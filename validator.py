@@ -551,7 +551,7 @@ def run_checks(
                     worker=result["worker"],
                     status=result["status"],
                 )
-            except ValidationFailure as error:
+            except (httpx.HTTPError, ValidationFailure) as error:
                 message = str(error)
                 failures.append(f"{frontend['name']}/{check['name']}: {message}")
                 emit(

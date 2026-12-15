@@ -139,6 +139,90 @@ class BackgroundTrafficTests(unittest.TestCase):
         self.assertIn("held candidate 42", traffic.failures[0])
 
 
+class CheckFailureTests(unittest.TestCase):
+    def setUp(self):
+        validator.EVENTS.clear()
+
+    def test_http_error_names_frontend_check_worker_and_reason(self):
+        config = base_config()
+        config["checks"] = [config["checks"][3]]
+        counts = validator.new_worker_counts(config)
+        request = httpx.Request("POST", "http://frontend-0/v1/chat/completions")
+
+        with (
+            mock.patch.object(validator, "probe_unpinned", return_value="1"),
+            mock.patch.object(
+                validator,
+                "send_request",
+                side_effect=httpx.ConnectError("candidate unavailable", request=request),
+            ),
+        ):
+            failures = validator.run_checks(mock.Mock(), config, counts)
+
+        self.assertEqual(len(failures), 2)
+        self.assertIn("frontend-0/tool-call: candidate unavailable", failures[0])
+        failure_event = next(
+            event
+            for event in validator.EVENTS
+            if event["event"] == "check_failed"
+        )
+        self.assertEqual(failure_event["frontend"], "frontend-0")
+        self.assertEqual(failure_event["check"], "tool-call")
+        self.assertEqual(failure_event["worker_id"], "42")
+        self.assertEqual(failure_event["reason"], "candidate unavailable")
+
+    def test_failed_check_never_releases_candidate(self):
+        config = base_config()
+        traffic = mock.Mock()
+        traffic.counts = validator.new_worker_counts(config)
+
+        with tempfile.TemporaryDirectory() as directory:
+            artifact_path = Path(directory)
+            with (
+                mock.patch("sys.argv", ["validator.py"]),
+                mock.patch.object(
+                    validator,
+                    "load_config",
+                    return_value=(config, "a" * 64),
+                ),
+                mock.patch.object(
+                    validator,
+                    "manifest",
+                    return_value={"model": "test-model"},
+                ),
+                mock.patch.object(
+                    validator,
+                    "create_artifact_bundle",
+                    return_value=artifact_path,
+                ),
+                mock.patch.object(validator.httpx, "Client"),
+                mock.patch.object(validator, "run_isolation"),
+                mock.patch.object(
+                    validator,
+                    "BackgroundTraffic",
+                    return_value=traffic,
+                ),
+                mock.patch.object(
+                    validator,
+                    "run_checks",
+                    return_value=["frontend-0/tool-call: broken parser"],
+                ),
+                mock.patch.object(validator, "release_candidate") as release,
+                mock.patch.object(validator, "wait_for_release") as wait,
+            ):
+                outcome = validator.main()
+
+            self.assertEqual(outcome, 1)
+            release.assert_not_called()
+            wait.assert_not_called()
+            result = json.loads((artifact_path / "result.json").read_text())
+            self.assertEqual(result["outcome"], "rejected")
+            self.assertEqual(
+                result["failures"],
+                ["frontend-0/tool-call: broken parser"],
+            )
+
+
 class AssertionTests(unittest.TestCase):
     def test_structured_output_requires_exact_parsed_value(self):
         result = {
