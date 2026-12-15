@@ -39,7 +39,8 @@ release:
   timeout_seconds: 30
   poll_interval_seconds: 0.25
 
-results_file: results/latest.json
+# Keep all generated run bundles under one relative directory.
+artifacts_dir: artifacts
 
 traffic_probe:
   endpoint: /v1/chat/completions

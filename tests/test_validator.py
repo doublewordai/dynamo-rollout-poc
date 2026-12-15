@@ -32,7 +32,7 @@ def base_config():
         "isolation": {"requests_per_frontend": 2},
         "background_traffic": {"interval_seconds": 0.1},
         "release": {"timeout_seconds": 10, "poll_interval_seconds": 0.01},
-        "results_file": "results/latest.json",
+        "artifacts_dir": "artifacts",
         "traffic_probe": {
             "endpoint": "/v1/chat/completions",
             "body": {"model": "test-model", "messages": []},
@@ -82,6 +82,12 @@ class ConfigTests(unittest.TestCase):
                     "Unresolved configuration variables",
                 ):
                     validator.load_config(str(path))
+
+    def test_rejects_artifact_directory_outside_working_tree(self):
+        config = base_config()
+        config["artifacts_dir"] = "../outside"
+        with self.assertRaisesRegex(validator.ValidationFailure, "artifacts_dir"):
+            validator.validate_config(config)
 
 
 class RequestTests(unittest.TestCase):
@@ -237,6 +243,43 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(result["config_file"], "config.yaml")
         self.assertEqual(result["invocation"], "./run-poc.sh config.yaml")
         self.assertNotIn("machine-specific", json.dumps(result))
+
+
+class ArtifactTests(unittest.TestCase):
+    def setUp(self):
+        validator.EVENTS.clear()
+        validator.EVENT_LOG_PATH = None
+
+    def tearDown(self):
+        validator.EVENT_LOG_PATH = None
+
+    def test_bundle_contains_manifest_log_result_and_external_drop_zone(self):
+        config = base_config()
+        run_manifest = {"model": "test-model"}
+        with tempfile.TemporaryDirectory() as directory:
+            # This helper is tested directly after configuration validation is
+            # covered separately, so use the temporary directory as its root.
+            config["artifacts_dir"] = directory
+            bundle = validator.create_artifact_bundle(
+                config, run_manifest, "test-run-id"
+            )
+            validator.emit("error", "check_failed", reason="broken parser")
+            validator.write_results(
+                bundle,
+                run_manifest,
+                "test-run-id",
+                "rejected",
+                failures=["broken parser"],
+            )
+
+            self.assertEqual(
+                json.loads((bundle / "manifest.json").read_text()), run_manifest
+            )
+            log = (bundle / "validator.jsonl").read_text().splitlines()
+            self.assertEqual(json.loads(log[0])["event"], "check_failed")
+            result = json.loads((bundle / "result.json").read_text())
+            self.assertEqual(result["outcome"], "rejected")
+            self.assertTrue((bundle / "external" / "README.txt").is_file())
 
 
 if __name__ == "__main__":

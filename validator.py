@@ -25,6 +25,8 @@ class ValidationFailure(Exception):
 
 
 EVENTS: list[dict[str, Any]] = []
+EVENT_LOG_PATH: Path | None = None
+EVENT_LOCK = threading.Lock()
 WorkerCounts = dict[str, Counter[str]]
 
 
@@ -39,8 +41,13 @@ def emit(level: str, event: str, **fields: Any) -> None:
         "event": event,
         **fields,
     }
-    EVENTS.append(record)
-    print(json.dumps(record, sort_keys=True), flush=True)
+    line = json.dumps(record, sort_keys=True)
+    with EVENT_LOCK:
+        EVENTS.append(record)
+        if EVENT_LOG_PATH is not None:
+            with EVENT_LOG_PATH.open("a") as stream:
+                stream.write(line + "\n")
+    print(line, flush=True)
 
 
 def new_worker_counts(config: dict[str, Any]) -> WorkerCounts:
@@ -142,7 +149,15 @@ def validate_config(config: dict[str, Any]) -> None:
         "release.poll_interval_seconds",
     )
 
-    require_string(config.get("results_file"), "results_file")
+    artifacts_dir = Path(require_string(config.get("artifacts_dir"), "artifacts_dir"))
+    if (
+        artifacts_dir.is_absolute()
+        or artifacts_dir == Path(".")
+        or ".." in artifacts_dir.parts
+    ):
+        raise ValidationFailure(
+            "artifacts_dir must be a relative directory without '..'"
+        )
     validate_request_spec(config.get("traffic_probe"), "traffic_probe")
 
     checks = config.get("checks")
@@ -660,36 +675,62 @@ def manifest(
     }
 
 
-def write_results(
+def write_json_atomic(path: Path, value: dict[str, Any]) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+    temporary.replace(path)
+
+
+def create_artifact_bundle(
     config: dict[str, Any],
+    run_manifest: dict[str, Any],
+    run_id: str,
+) -> Path:
+    global EVENT_LOG_PATH
+
+    started = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    routing_mode = re.sub(
+        r"[^a-zA-Z0-9_.-]+", "-", config["metadata"]["routing_mode"]
+    )
+    path = Path(config["artifacts_dir"]) / f"{started}-{routing_mode}-{run_id}"
+    path.mkdir(parents=True, exist_ok=False)
+    external = path / "external"
+    external.mkdir()
+    (external / "README.txt").write_text(
+        "Place sanitized frontend, incumbent, and candidate logs for this run here.\n"
+        "Do not add credentials, private addresses, or raw configuration files.\n"
+    )
+    write_json_atomic(path / "manifest.json", run_manifest)
+    EVENT_LOG_PATH = path / "validator.jsonl"
+    EVENT_LOG_PATH.touch()
+    return path
+
+
+def write_results(
+    artifact_path: Path,
     run_manifest: dict[str, Any],
     run_id: str,
     outcome: str,
     **fields: Any,
 ) -> None:
-    path = Path(config["results_file"])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "run_id": run_id,
-                "outcome": outcome,
-                "manifest": run_manifest,
-                "events": EVENTS,
-                **fields,
-            },
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n"
+    write_json_atomic(
+        artifact_path / "result.json",
+        {
+            "schema_version": 1,
+            "run_id": run_id,
+            "outcome": outcome,
+            "manifest": run_manifest,
+            "events": EVENTS,
+            **fields,
+        },
     )
-    temporary.replace(path)
 
 
 def main() -> int:
+    global EVENT_LOG_PATH
+
     EVENTS.clear()
+    EVENT_LOG_PATH = None
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="config.yaml")
     args = parser.parse_args()
@@ -702,6 +743,17 @@ def main() -> int:
         return 2
 
     run_manifest = manifest(config, config_digest, args.config)
+    try:
+        artifact_path = create_artifact_bundle(config, run_manifest, run_id)
+    except OSError as error:
+        emit("error", "artifact_setup_failed", run_id=run_id, reason=str(error))
+        return 2
+    emit(
+        "info",
+        "artifact_bundle_created",
+        run_id=run_id,
+        artifact_directory=str(artifact_path),
+    )
     timeout = config["request"]["timeout_seconds"]
     counts = new_worker_counts(config)
     background_counts: dict[str, dict[str, int]] = {}
@@ -727,7 +779,7 @@ def main() -> int:
                     worker_counts=plain_worker_counts(counts),
                 )
                 write_results(
-                    config,
+                    artifact_path,
                     run_manifest,
                     run_id,
                     "rejected",
@@ -751,7 +803,7 @@ def main() -> int:
             worker_counts=plain_worker_counts(counts),
         )
         write_results(
-            config,
+            artifact_path,
             run_manifest,
             run_id,
             "accepted",
@@ -770,7 +822,7 @@ def main() -> int:
             worker_counts=plain_worker_counts(counts),
         )
         write_results(
-            config,
+            artifact_path,
             run_manifest,
             run_id,
             "failed",
@@ -788,7 +840,7 @@ def main() -> int:
             reason=str(error),
         )
         write_results(
-            config,
+            artifact_path,
             run_manifest,
             run_id,
             "failed",

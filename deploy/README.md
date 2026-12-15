@@ -51,6 +51,24 @@ export ROUTING_MODE=kv  # or round-robin
 Every request asks Dynamo to return `nvext.worker_id`, and the validator checks
 `nvext.worker_id.decode_worker_id` against the candidate.
 
+Each invocation creates one self-contained directory under `artifacts/`, named
+with its UTC start time, routing mode and run ID:
+
+```text
+artifacts/<timestamp>-<routing-mode>-<run-id>/
+├── manifest.json
+├── result.json
+├── validator.jsonl
+└── external/
+    └── README.txt
+```
+
+`validator.jsonl` receives structured events as the run proceeds. `result.json`
+contains the final outcome, events and worker counts. `manifest.json` contains
+the reproducibility metadata. Put sanitized frontend and worker logs in
+`external/`. Raw `config.yaml` is deliberately not copied because it may contain
+private addresses or credentials.
+
 ## Tests
 
 ```bash
@@ -108,9 +126,11 @@ exception as a failed experiment, not as evidence of acceptance or rejection.
 
 ## Evidence package
 
-Keep one directory per case containing:
+The validator creates one artifact directory per run. Keep that directory as
+the evidence package for the case; add the following sanitized external evidence
+to its `external/` directory:
 
-- a sanitized copy of the validator JSON result;
+- the generated validator JSON result and JSONL event log;
 - the Dynamo commit and immutable image digest;
 - the validator commit;
 - model, engine, parser and routing-mode descriptions;
@@ -120,8 +140,8 @@ Keep one directory per case containing:
 - the exact reproducible commands with secrets and private addresses replaced
   by descriptive placeholders.
 
-The generated `results/latest.json` is ignored intentionally. Copy it to a
-case-specific evidence directory only after completing the review below.
+The entire `artifacts/` tree is ignored intentionally. Review and sanitize a run
+directory before copying it into a case-specific location for publication.
 
 ## Public-repository review
 
