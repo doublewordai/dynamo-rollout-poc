@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+.DS_Store
+*.py[cod]
+config.yaml
+results/latest.json
+results/latest.json.tmp
+
+tmp/
