@@ -418,6 +418,15 @@ def assert_expected(
                 )
             continue
 
+        if "content_not_contains" in rule:
+            forbidden = str(rule["content_not_contains"])
+            content = result.get("content") or ""
+            if forbidden in content:
+                raise ValidationFailure(
+                    f"{check_name}: content contains {forbidden!r}: {content[:300]!r}"
+                )
+            continue
+
         if "body_contains" in rule:
             expected = str(rule["body_contains"])
             if expected not in result["text"]:

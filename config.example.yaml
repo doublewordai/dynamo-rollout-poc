@@ -149,6 +149,9 @@ checks:
       assertions:
         - json_path: choices.0.message.tool_calls.0.function.name
           equals: get_weather
+        # A parser that half-matches the model's format can still extract the
+        # call but leak the markup into the reply.
+        - content_not_contains: "<tool_call>"
         - json_path: choices.0.message.tool_calls.0.function.arguments
           valid_json: true
           parsed_equals:

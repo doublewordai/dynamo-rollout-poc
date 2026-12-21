@@ -485,3 +485,14 @@ class ExampleConfigTests(unittest.TestCase):
         tool = next(check for check in config["checks"] if check["name"] == "tool-call")
         self.assertNotIn("tool_choice", tool["body"])
         self.assertIn("followup", tool)
+
+
+class LeakedMarkupTests(unittest.TestCase):
+    def test_leaked_tool_markup_fails(self):
+        result = {"status": 200, "text": "", "json": {}, "content": "<tool_call>\n</tool_call>"}
+        with self.assertRaisesRegex(validator.ValidationFailure, "<tool_call>"):
+            validator.assert_expected(
+                "tool-call",
+                {"status": 200, "assertions": [{"content_contains": ""}, {"content_not_contains": "<tool_call>"}]},
+                result,
+            )
