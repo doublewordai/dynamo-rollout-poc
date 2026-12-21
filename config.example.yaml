@@ -1,0 +1,176 @@
+metadata:
+  # The readiness stack is not merged into Dynamo main. For an experimental
+  # run, pin an exact reviewed commit such as the head of upstream PR #19602.
+  dynamo_commit: ${DYNAMO_COMMIT}
+  dynamo_image: ${DYNAMO_IMAGE}
+  model: ${MODEL}
+  engine: ${ENGINE}
+  hardware: ${HARDWARE}
+  routing_mode: ${ROUTING_MODE}
+
+frontends:
+  # Use individual frontend Pod addresses, not one load-balanced Service.
+  - name: frontend-0
+    url: ${FRONTEND_0_URL}
+  - name: frontend-1
+    url: ${FRONTEND_1_URL}
+
+candidate:
+  worker_id: ${CANDIDATE_WORKER_ID}
+  admin_url: ${CANDIDATE_ADMIN_URL}
+
+request:
+  timeout_seconds: 60
+  pin_field: backend_instance_id
+
+# Dynamo emits worker attribution only when nvext.extra_fields requests it.
+# The validator adds that request option to every probe automatically.
+worker_identity:
+  header: null
+  json_path: nvext.worker_id.decode_worker_id
+
+isolation:
+  requests_per_frontend: 20
+
+background_traffic:
+  interval_seconds: 0.1
+
+release:
+  timeout_seconds: 30
+  poll_interval_seconds: 0.25
+
+# Keep all generated run bundles under one relative directory.
+artifacts_dir: artifacts
+
+traffic_probe:
+  endpoint: /v1/chat/completions
+  body:
+    model: ${MODEL}
+    max_tokens: 16
+    messages:
+      - role: user
+        content: "Reply with exactly: ROLLOUT_PROBE"
+
+checks:
+  - name: text
+    endpoint: /v1/chat/completions
+    body:
+      model: ${MODEL}
+      temperature: 0
+      max_tokens: 16
+      messages:
+        - role: user
+          content: "Reply with exactly: ROLLOUT_OK"
+    expect:
+      status: 200
+      assertions:
+        - json_path: choices.0.message.content
+          equals_trimmed: ROLLOUT_OK
+    require_candidate: true
+
+  - name: streaming
+    endpoint: /v1/chat/completions
+    stream: true
+    body:
+      model: ${MODEL}
+      temperature: 0
+      max_tokens: 16
+      stream: true
+      messages:
+        - role: user
+          content: "Reply with exactly: STREAM_OK"
+    expect:
+      status: 200
+      assertions:
+        - body_contains: STREAM_OK
+    require_candidate: true
+
+  - name: structured-output
+    endpoint: /v1/chat/completions
+    body:
+      model: ${MODEL}
+      temperature: 0
+      max_tokens: 32
+      messages:
+        - role: user
+          content: "Return JSON with status set to ready."
+      response_format:
+        type: json_schema
+        json_schema:
+          name: rollout_status
+          schema:
+            type: object
+            properties:
+              status:
+                type: string
+            required: [status]
+            additionalProperties: false
+    expect:
+      status: 200
+      assertions:
+        - json_path: choices.0.message.content
+          valid_json: true
+          parsed_equals:
+            status: ready
+    require_candidate: true
+
+  - name: tool-call
+    endpoint: /v1/chat/completions
+    body:
+      model: ${MODEL}
+      temperature: 0
+      max_tokens: 128
+      messages:
+        - role: user
+          content: "Use get_weather to find the weather in Toronto. Do not answer without calling the tool."
+      tools:
+        - type: function
+          function:
+            name: get_weather
+            description: Get the weather for a city
+            parameters:
+              type: object
+              properties:
+                city:
+                  type: string
+              required: [city]
+      tool_choice: auto
+    expect:
+      status: 200
+      assertions:
+        - json_path: choices.0.message.tool_calls.0.function.name
+          equals: get_weather
+        - json_path: choices.0.message.tool_calls.0.function.arguments
+          valid_json: true
+          parsed_equals:
+            city: Toronto
+        - body_not_contains: "<tool_call>"
+    require_candidate: true
+
+  - name: reasoning
+    endpoint: /v1/chat/completions
+    body:
+      model: ${MODEL}
+      temperature: 0
+      max_tokens: 128
+      messages:
+        - role: user
+          content: "Which is larger, 17 or 12?"
+      chat_template_kwargs:
+        enable_thinking: true
+    expect:
+      status: 200
+      assertions:
+        - json_path: choices.0.message.reasoning_content
+          non_empty: true
+    require_candidate: true
+
+  - name: invalid-request
+    endpoint: /v1/chat/completions
+    body:
+      model: ${MODEL}
+      messages: not-a-list
+    expect:
+      status: [400, 422]
+    # Frontend validation may reject this before dispatch.
+    require_candidate: false

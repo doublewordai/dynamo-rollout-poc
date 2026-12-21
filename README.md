@@ -96,7 +96,16 @@ Useful details from #19602:
   routing.
 - **Fail:** the candidate stays held and the existing worker keeps serving.
 
-**Failure case:** a candidate with a mismatched tool-call parser.
+**Failure cases:** wrong weights or a deliberately broken engine configuration.
+Both faults are observable through a shared frontend and must leave the candidate
+held.
+
+**Known limitation:** tool and reasoning parsing happen in the frontend, not in
+an individual worker. A candidate-local parser mismatch therefore cannot be
+validated reliably through a frontend that already loaded the incumbent's model
+card. The tool-call check validates the behavior exposed by each frontend; it
+does not prove that a candidate-local parser configuration is correct. A direct
+worker test can diagnose that configuration, but tests a different request path.
 
 **Observability (must have):** a failed validation must emit error logs and
 signals that alerting can be built on. They must name the worker, the check
@@ -136,11 +145,15 @@ For each routing mode (KV, round-robin):
 
 **Failure path**
 
-- With the mismatched tool-call parser, the tool-call check fails and the
-  validator does not release the candidate.
+- With wrong weights or a broken engine configuration, a pinned capability
+  check fails and the validator does not release the candidate.
 - The candidate receives no unpinned traffic.
 - The existing worker serves throughout with no client-visible errors.
 - Show the emitted error logs or signals.
+
+Client probes establish sampled isolation only. To claim that zero unpinned
+requests reached the candidate, include authoritative frontend or worker
+counter snapshots in the published evidence.
 
 **Reproducibility**
 
