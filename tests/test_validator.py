@@ -368,3 +368,120 @@ class ArtifactTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+FRONTEND = {"name": "frontend-0", "url": "http://frontend-0"}
+
+
+def sse(chunks, done=True):
+    lines = [f"data: {json.dumps(chunk)}\n\n" for chunk in chunks]
+    if done:
+        lines.append("data: [DONE]\n\n")
+    return "".join(lines).encode()
+
+
+class StreamingTests(unittest.TestCase):
+    def stream_check(self, body):
+        def handler(request):
+            return httpx.Response(200, content=body)
+
+        spec = {
+            "endpoint": "/v1/chat/completions",
+            "stream": True,
+            "body": {"model": "m", "messages": [], "stream": True},
+        }
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            return validator.send_request(client, base_config(), FRONTEND, spec, pinned=True)
+
+    def test_token_split_answer_is_assembled_before_matching(self):
+        worker = {"worker_id": {"decode_worker_id": 42}}
+        result = self.stream_check(sse([
+            {"choices": [{"delta": {"content": "STREAM"}}], "nvext": worker},
+            {"choices": [{"delta": {"content": "_OK"}}], "nvext": worker},
+            {"choices": [{"delta": {}, "finish_reason": "stop"}], "nvext": worker},
+        ]))
+        self.assertNotIn("STREAM_OK", result["text"])
+        validator.assert_expected(
+            "streaming",
+            {"status": 200, "assertions": [{"content_contains": "STREAM_OK"}]},
+            result,
+        )
+        self.assertEqual(result["worker"], "42")
+
+    def test_truncated_stream_fails(self):
+        result = self.stream_check(sse(
+            [{"choices": [{"delta": {"content": "STREAM_OK"}}]}], done=False
+        ))
+        with self.assertRaisesRegex(validator.ValidationFailure, "DONE"):
+            validator.assert_expected("streaming", {"status": 200}, result)
+
+
+class ToolFollowupTests(unittest.TestCase):
+    def check(self):
+        return {
+            "name": "tool-call",
+            "endpoint": "/v1/chat/completions",
+            "body": {
+                "model": "m",
+                "messages": [{"role": "user", "content": "weather?"}],
+                "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+            },
+            "followup": {
+                "tool_result": {"celsius": 18},
+                "assertions": [{"content_contains": "18"}],
+            },
+        }
+
+    def first(self):
+        return {
+            "json": {"choices": [{"message": {"tool_calls": [{
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\": \"Toronto\"}"},
+            }]}}]},
+        }
+
+    def run_followup(self, reply):
+        seen = {}
+
+        def handler(request):
+            seen.update(json.loads(request.content))
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": reply}}],
+                "nvext": {"worker_id": {"decode_worker_id": 42}},
+            })
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            result = validator.send_followup(
+                client, base_config(), FRONTEND, self.check(), self.first()
+            )
+        return seen, result
+
+    def test_followup_answers_the_call_and_pins_the_candidate(self):
+        seen, result = self.run_followup("It is 18 degrees.")
+        roles = [message["role"] for message in seen["messages"]]
+        self.assertEqual(roles, ["user", "assistant", "tool"])
+        self.assertEqual(seen["messages"][2]["tool_call_id"], "call-1")
+        self.assertEqual(seen["nvext"]["backend_instance_id"], 42)
+        self.assertNotIn("tool_choice", seen)
+        self.assertEqual(result["worker"], "42")
+
+    def test_followup_that_ignores_the_result_fails(self):
+        with self.assertRaisesRegex(validator.ValidationFailure, "followup"):
+            self.run_followup("I cannot check the weather.")
+
+    def test_missing_tool_call_fails(self):
+        first = {"json": {"choices": [{"message": {"content": "<tool_call>..."}}]}}
+        with httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(500))) as client:
+            with self.assertRaisesRegex(validator.ValidationFailure, "no tool call"):
+                validator.send_followup(client, base_config(), FRONTEND, self.check(), first)
+
+
+class ExampleConfigTests(unittest.TestCase):
+    def test_example_tool_check_does_not_force_the_tool(self):
+        import yaml
+
+        config = yaml.safe_load(Path("config.example.yaml").read_text())
+        tool = next(check for check in config["checks"] if check["name"] == "tool-call")
+        self.assertNotIn("tool_choice", tool["body"])
+        self.assertIn("followup", tool)

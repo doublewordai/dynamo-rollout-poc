@@ -24,6 +24,13 @@ class ValidationFailure(Exception):
     pass
 
 
+# 0: accepted and released. 1: candidate rejected and held.
+# 2: configuration error. 3: the experiment itself failed (no verdict).
+EXIT_ACCEPTED = 0
+EXIT_REJECTED = 1
+EXIT_FAILED = 3
+
+
 EVENTS: list[dict[str, Any]] = []
 EVENT_LOG_PATH: Path | None = None
 EVENT_LOCK = threading.Lock()
@@ -297,9 +304,18 @@ def make_unique(body: dict[str, Any]) -> None:
 def parse_stream(
     config: dict[str, Any],
     response: httpx.Response,
-) -> tuple[str, str | None]:
+) -> dict[str, Any]:
+    """Read an SSE stream and assemble the deltas.
+
+    A string the model emits as several tokens arrives in several chunks, so
+    assertions must run on the assembled content, never on the raw lines.
+    """
     lines: list[str] = []
     serving_worker: str | None = None
+    content: list[str] = []
+    reasoning: list[str] = []
+    finish_reason: str | None = None
+    done = False
     for line in response.iter_lines():
         if not line:
             continue
@@ -308,13 +324,28 @@ def parse_stream(
             continue
         data = line.removeprefix("data:").strip()
         if data == "[DONE]":
+            done = True
             continue
         try:
             payload = json.loads(data)
         except json.JSONDecodeError:
             continue
         serving_worker = response_worker(config, response, payload) or serving_worker
-    return "\n".join(lines), serving_worker
+        for choice in payload.get("choices") or []:
+            delta = choice.get("delta") or {}
+            if isinstance(delta.get("content"), str):
+                content.append(delta["content"])
+            if isinstance(delta.get("reasoning_content"), str):
+                reasoning.append(delta["reasoning_content"])
+            finish_reason = choice.get("finish_reason") or finish_reason
+    return {
+        "text": "\n".join(lines),
+        "worker": serving_worker,
+        "content": "".join(content),
+        "reasoning": "".join(reasoning),
+        "finish_reason": finish_reason,
+        "done": done,
+    }
 
 
 def send_request(
@@ -334,23 +365,25 @@ def send_request(
     url = frontend["url"].rstrip("/") + request_spec["endpoint"]
     if request_spec.get("stream", False):
         with client.stream("POST", url, json=body) as response:
-            text, serving_worker = parse_stream(config, response)
-            return {
-                "status": response.status_code,
-                "text": text,
-                "json": None,
-                "worker": serving_worker,
-            }
+            parsed = parse_stream(config, response)
+            return {"status": response.status_code, "json": None, "stream": True, **parsed}
 
     response = client.post(url, json=body)
     try:
         payload = response.json()
     except (json.JSONDecodeError, ValueError):
         payload = None
+    content = None
+    try:
+        content = get_path(payload, "choices.0.message.content")
+    except (KeyError, IndexError, TypeError, ValueError):
+        pass
     return {
         "status": response.status_code,
         "text": response.text,
         "json": payload,
+        "content": content if isinstance(content, str) else None,
+        "stream": False,
         "worker": response_worker(config, response, payload),
     }
 
@@ -368,7 +401,23 @@ def assert_expected(
             f"{result['status']}: {result['text'][:500]}"
         )
 
+    if result.get("stream") and result["status"] == 200:
+        if not result.get("done") or not result.get("finish_reason"):
+            raise ValidationFailure(
+                f"{check_name}: stream ended without [DONE] and a finish_reason"
+            )
+
     for rule in expect.get("assertions", []):
+        if "content_contains" in rule:
+            expected = str(rule["content_contains"]).lower()
+            content = result.get("content") or ""
+            if expected not in content.lower():
+                raise ValidationFailure(
+                    f"{check_name}: content does not contain {expected!r}: "
+                    f"{content[:300]!r}"
+                )
+            continue
+
         if "body_contains" in rule:
             expected = str(rule["body_contains"])
             if expected not in result["text"]:
@@ -385,6 +434,8 @@ def assert_expected(
                 f"{check_name}: response is missing {path}"
             ) from error
 
+        if isinstance(actual, str) and rule.get("strip", True):
+            actual = actual.strip()
         if "equals" in rule and actual != rule["equals"]:
             raise ValidationFailure(
                 f"{check_name}: {path} expected {rule['equals']!r}, "
@@ -409,6 +460,48 @@ def assert_expected(
                     f"{check_name}: parsed {path} expected "
                     f"{rule['parsed_equals']!r}, received {parsed!r}"
                 )
+
+
+def send_followup(
+    client: httpx.Client,
+    config: dict[str, Any],
+    frontend: dict[str, str],
+    check: dict[str, Any],
+    first: dict[str, Any],
+) -> dict[str, Any]:
+    """Answer the first response's tool call and send the next turn.
+
+    The second turn goes through the tool-call parser's view of the history,
+    so a parser that cannot round-trip its own calls fails here.
+    """
+    followup = check["followup"]
+    message = get_path(first["json"], "choices.0.message")
+    calls = message.get("tool_calls") or []
+    if not calls:
+        raise ValidationFailure(f"{check['name']}: no tool call to answer")
+    body = copy.deepcopy(check["body"])
+    body.pop("tool_choice", None)
+    body["messages"] = list(body["messages"]) + [
+        {"role": "assistant", "content": None, "tool_calls": calls},
+        {
+            "role": "tool",
+            "tool_call_id": calls[0].get("id", "call-0"),
+            "content": json.dumps(followup["tool_result"]),
+        },
+    ]
+    result = send_request(
+        client,
+        config,
+        frontend,
+        {"endpoint": check["endpoint"], "body": body},
+        pinned=True,
+    )
+    assert_expected(
+        f"{check['name']}/followup",
+        {"status": 200, "assertions": followup.get("assertions", [])},
+        result,
+    )
+    return result
 
 
 def probe_unpinned(
@@ -533,16 +626,22 @@ def run_checks(
                     pinned=True,
                 )
                 assert_expected(check["name"], check["expect"], result)
+                results = [result]
+                if check.get("followup"):
+                    results.append(
+                        send_followup(client, config, frontend, check, result)
+                    )
                 if check.get("require_candidate", True):
-                    if result["worker"] is None:
-                        raise ValidationFailure(
-                            f"{check['name']}: response does not identify the serving worker"
-                        )
-                    if result["worker"] != candidate:
-                        raise ValidationFailure(
-                            f"{check['name']}: expected candidate {candidate}, "
-                            f"received worker {result['worker']}"
-                        )
+                    for item in results:
+                        if item["worker"] is None:
+                            raise ValidationFailure(
+                                f"{check['name']}: response does not identify the serving worker"
+                            )
+                        if item["worker"] != candidate:
+                            raise ValidationFailure(
+                                f"{check['name']}: expected candidate {candidate}, "
+                                f"received worker {item['worker']}"
+                            )
                 emit(
                     "info",
                     "check_passed",
@@ -830,7 +929,7 @@ def main() -> int:
             worker_counts=plain_worker_counts(counts),
             background_worker_counts=background_counts,
         )
-        return 1
+        return EXIT_FAILED
     except Exception as error:
         emit(
             "error",
@@ -849,7 +948,7 @@ def main() -> int:
             worker_counts=plain_worker_counts(counts),
             background_worker_counts=background_counts,
         )
-        return 1
+        return EXIT_FAILED
 
 
 if __name__ == "__main__":

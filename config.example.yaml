@@ -46,6 +46,9 @@ traffic_probe:
   endpoint: /v1/chat/completions
   body:
     model: ${MODEL}
+    max_tokens: 16
+    chat_template_kwargs:
+      enable_thinking: false
     messages:
       - role: user
         content: "Reply with exactly: ROLLOUT_PROBE"
@@ -56,6 +59,8 @@ checks:
     body:
       model: ${MODEL}
       temperature: 0
+      chat_template_kwargs:
+        enable_thinking: false
       messages:
         - role: user
           content: "Reply with exactly: ROLLOUT_OK"
@@ -73,13 +78,16 @@ checks:
       model: ${MODEL}
       temperature: 0
       stream: true
+      chat_template_kwargs:
+        enable_thinking: false
       messages:
         - role: user
           content: "Reply with exactly: STREAM_OK"
     expect:
       status: 200
       assertions:
-        - body_contains: STREAM_OK
+        # Assembled from the deltas: the model may emit STREAM_OK as several tokens.
+        - content_contains: STREAM_OK
     require_candidate: true
 
   - name: structured-output
@@ -87,6 +95,8 @@ checks:
     body:
       model: ${MODEL}
       temperature: 0
+      chat_template_kwargs:
+        enable_thinking: false
       messages:
         - role: user
           content: "Return JSON with status set to ready."
@@ -115,9 +125,11 @@ checks:
     body:
       model: ${MODEL}
       temperature: 0
+      chat_template_kwargs:
+        enable_thinking: false
       messages:
         - role: user
-          content: "What is the weather in Toronto?"
+          content: "What is the weather in Toronto? Use the get_weather tool."
       tools:
         - type: function
           function:
@@ -129,10 +141,9 @@ checks:
                 city:
                   type: string
               required: [city]
-      tool_choice:
-        type: function
-        function:
-          name: get_weather
+      # No tool_choice: a forced (named or required) choice makes Dynamo build
+      # the call from guided JSON and skip the tool-call parser, so a candidate
+      # with the wrong parser would pass.
     expect:
       status: 200
       assertions:
@@ -142,6 +153,12 @@ checks:
           valid_json: true
           parsed_equals:
             city: Toronto
+    # Second turn: answer the call and check the reply uses the result.
+    followup:
+      tool_result:
+        celsius: 18
+      assertions:
+        - content_contains: "18"
     require_candidate: true
 
   - name: reasoning
