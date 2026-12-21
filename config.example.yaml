@@ -46,6 +46,7 @@ traffic_probe:
   endpoint: /v1/chat/completions
   body:
     model: ${MODEL}
+    max_tokens: 16
     messages:
       - role: user
         content: "Reply with exactly: ROLLOUT_PROBE"
@@ -56,6 +57,7 @@ checks:
     body:
       model: ${MODEL}
       temperature: 0
+      max_tokens: 16
       messages:
         - role: user
           content: "Reply with exactly: ROLLOUT_OK"
@@ -63,7 +65,7 @@ checks:
       status: 200
       assertions:
         - json_path: choices.0.message.content
-          equals: ROLLOUT_OK
+          equals_trimmed: ROLLOUT_OK
     require_candidate: true
 
   - name: streaming
@@ -72,6 +74,7 @@ checks:
     body:
       model: ${MODEL}
       temperature: 0
+      max_tokens: 16
       stream: true
       messages:
         - role: user
@@ -87,6 +90,7 @@ checks:
     body:
       model: ${MODEL}
       temperature: 0
+      max_tokens: 32
       messages:
         - role: user
           content: "Return JSON with status set to ready."
@@ -115,9 +119,10 @@ checks:
     body:
       model: ${MODEL}
       temperature: 0
+      max_tokens: 128
       messages:
         - role: user
-          content: "What is the weather in Toronto?"
+          content: "Use get_weather to find the weather in Toronto. Do not answer without calling the tool."
       tools:
         - type: function
           function:
@@ -129,10 +134,7 @@ checks:
                 city:
                   type: string
               required: [city]
-      tool_choice:
-        type: function
-        function:
-          name: get_weather
+      tool_choice: auto
     expect:
       status: 200
       assertions:
@@ -142,6 +144,7 @@ checks:
           valid_json: true
           parsed_equals:
             city: Toronto
+        - body_not_contains: "<tool_call>"
     require_candidate: true
 
   - name: reasoning
@@ -149,6 +152,7 @@ checks:
     body:
       model: ${MODEL}
       temperature: 0
+      max_tokens: 128
       messages:
         - role: user
           content: "Which is larger, 17 or 12?"

@@ -78,14 +78,14 @@ private addresses or credentials.
 ## Experiment matrix
 
 Run all four cases against the same model, engine, hardware and Dynamo image.
-Change only the routing mode or parser configuration named by the case.
+Change only the routing mode or candidate fault named by the case.
 
-| Case | Routing mode | Candidate parser | Required outcome |
+| Case | Routing mode | Candidate fault | Required outcome |
 | --- | --- | --- | --- |
-| 1 | KV | Correct | Accepted and released |
-| 2 | KV | Deliberately mismatched | Rejected and held |
-| 3 | Round-robin | Correct | Accepted and released |
-| 4 | Round-robin | Deliberately mismatched | Rejected and held |
+| 1 | KV | None | Accepted and released |
+| 2 | KV | Wrong weights or broken engine configuration | Rejected and held |
+| 3 | Round-robin | None | Accepted and released |
+| 4 | Round-robin | Wrong weights or broken engine configuration | Rejected and held |
 
 For every case:
 
@@ -100,11 +100,17 @@ For every case:
 Do not reuse a released candidate for a rejection case. Each candidate process
 must start with a new worker identity and a fresh startup hold.
 
+Candidate-local tool and reasoning parser settings are not a valid negative case
+for this shared-frontend experiment. Parsing is frontend-owned, and a frontend
+that already loaded the incumbent's model card may never exercise the candidate's
+parser setting. The tool-call check covers behavior exposed by each frontend,
+not the candidate's local parser configuration.
+
 ## Acceptance criteria
 
 An acceptance case passes only when:
 
-- zero unpinned requests reach the candidate before release;
+- no validator or background probe is served by the candidate before release;
 - every pinned capability check reaches the candidate and passes through both
   frontends;
 - background incumbent traffic has no non-200 responses;
@@ -115,14 +121,27 @@ An acceptance case passes only when:
 
 A rejection case passes only when:
 
-- the tool-call check detects the deliberately mismatched parser;
+- a pinned capability check detects the wrong-weights or engine fault;
 - the validator exits non-zero without calling `POST /engine/ready`;
-- the candidate receives zero unpinned requests;
+- authoritative server counters or logs show that the candidate received zero
+  unpinned requests;
 - the incumbent continues serving through both frontends without errors; and
 - the result names the worker, failed check, frontend and failure reason.
 
 Treat missing worker attribution, incomplete results or an unexpected validator
 exception as a failed experiment, not as evidence of acceptance or rejection.
+
+The process exit codes preserve that distinction:
+
+- `0`: candidate accepted and released;
+- `1`: candidate conclusively rejected and left held;
+- `2`: configuration or artifact setup failed; and
+- `3`: experiment failed without a trustworthy admission verdict.
+
+The built-in probes provide sampled isolation evidence. A claim of zero leaked
+requests requires authoritative per-worker server counters or logs covering the
+entire pre-release interval; add those snapshots to `external/` before publishing
+the run.
 
 ## Evidence package
 

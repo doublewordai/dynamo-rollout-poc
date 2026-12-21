@@ -35,13 +35,17 @@ def base_config():
         "artifacts_dir": "artifacts",
         "traffic_probe": {
             "endpoint": "/v1/chat/completions",
-            "body": {"model": "test-model", "messages": []},
+            "body": {"model": "test-model", "messages": [], "max_tokens": 16},
         },
         "checks": [
             {
                 "name": name,
                 "endpoint": "/v1/chat/completions",
-                "body": {"model": "test-model", "messages": []},
+                "body": {
+                    "model": "test-model",
+                    "messages": [],
+                    "max_tokens": 16,
+                },
                 "expect": {"status": 200},
             }
             for name in (
@@ -70,6 +74,24 @@ class ConfigTests(unittest.TestCase):
         config = base_config()
         config["metadata"]["routing_mode"] = "random"
         with self.assertRaisesRegex(validator.ValidationFailure, "routing_mode"):
+            validator.validate_config(config)
+
+    def test_requires_full_dynamo_commit(self):
+        config = base_config()
+        config["metadata"]["dynamo_commit"] = "main"
+        with self.assertRaisesRegex(validator.ValidationFailure, "40-character"):
+            validator.validate_config(config)
+
+    def test_requires_immutable_image_digest(self):
+        config = base_config()
+        config["metadata"]["dynamo_image"] = "registry.example/dynamo:latest"
+        with self.assertRaisesRegex(validator.ValidationFailure, "immutable"):
+            validator.validate_config(config)
+
+    def test_requires_output_cap_for_generation_requests(self):
+        config = base_config()
+        del config["checks"][0]["body"]["max_tokens"]
+        with self.assertRaisesRegex(validator.ValidationFailure, "max_tokens"):
             validator.validate_config(config)
 
     def test_load_config_reports_unresolved_variables(self):
@@ -122,6 +144,45 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(result["worker"], "42")
         self.assertIn("worker_id", seen["nvext"]["extra_fields"])
 
+    def test_stream_content_is_reassembled_across_sse_chunks(self):
+        body = "\n".join(
+            (
+                'data: {"choices":[{"delta":{"content":"STREAM"},"finish_reason":null}],"nvext":{"worker_id":{"decode_worker_id":42}}}',
+                "",
+                'data: {"choices":[{"delta":{"content":"_OK"},"finish_reason":null}]}',
+                "",
+                'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+                "",
+                "data: [DONE]",
+                "",
+            )
+        )
+        response = httpx.Response(
+            200,
+            text=body,
+            request=httpx.Request("POST", "http://frontend-0/v1/chat/completions"),
+        )
+
+        content, worker, saw_done, saw_finish_reason, raw = validator.parse_stream(
+            base_config(), response
+        )
+
+        self.assertEqual(content, "STREAM_OK")
+        self.assertEqual(worker, "42")
+        self.assertTrue(saw_done)
+        self.assertTrue(saw_finish_reason)
+        self.assertIn("data: [DONE]", raw)
+
+    def test_malformed_sse_data_is_an_experiment_failure(self):
+        response = httpx.Response(
+            200,
+            text="data: {not-json}\n\n",
+            request=httpx.Request("POST", "http://frontend-0/v1/chat/completions"),
+        )
+
+        with self.assertRaisesRegex(validator.ExperimentFailure, "malformed JSON"):
+            validator.parse_stream(base_config(), response)
+
 
 class BackgroundTrafficTests(unittest.TestCase):
     def test_candidate_leak_fails_background_traffic(self):
@@ -143,7 +204,7 @@ class CheckFailureTests(unittest.TestCase):
     def setUp(self):
         validator.EVENTS.clear()
 
-    def test_http_error_names_frontend_check_worker_and_reason(self):
+    def test_http_error_is_an_experiment_failure_not_a_rejection(self):
         config = base_config()
         config["checks"] = [config["checks"][3]]
         counts = validator.new_worker_counts(config)
@@ -157,19 +218,38 @@ class CheckFailureTests(unittest.TestCase):
                 side_effect=httpx.ConnectError("candidate unavailable", request=request),
             ),
         ):
-            failures = validator.run_checks(mock.Mock(), config, counts)
+            with self.assertRaisesRegex(
+                validator.ExperimentFailure,
+                "frontend-0/tool-call: request failed: candidate unavailable",
+            ):
+                validator.run_checks(mock.Mock(), config, counts)
 
-        self.assertEqual(len(failures), 2)
-        self.assertIn("frontend-0/tool-call: candidate unavailable", failures[0])
-        failure_event = next(
-            event
-            for event in validator.EVENTS
-            if event["event"] == "check_failed"
+        self.assertFalse(
+            any(event["event"] == "check_failed" for event in validator.EVENTS)
         )
-        self.assertEqual(failure_event["frontend"], "frontend-0")
-        self.assertEqual(failure_event["check"], "tool-call")
-        self.assertEqual(failure_event["worker_id"], "42")
-        self.assertEqual(failure_event["reason"], "candidate unavailable")
+
+    def test_incomplete_stream_is_an_experiment_failure(self):
+        config = base_config()
+        config["checks"] = [config["checks"][1]]
+        config["checks"][0]["stream"] = True
+        counts = validator.new_worker_counts(config)
+        result = {
+            "status": 200,
+            "text": "STREAM_OK",
+            "json": None,
+            "worker": "42",
+            "stream_done": False,
+            "stream_finish_reason": True,
+        }
+
+        with (
+            mock.patch.object(validator, "probe_unpinned", return_value="1"),
+            mock.patch.object(validator, "send_request", return_value=result),
+        ):
+            with self.assertRaisesRegex(
+                validator.ExperimentFailure, "stream ended without"
+            ):
+                validator.run_checks(mock.Mock(), config, counts)
 
     def test_failed_check_never_releases_candidate(self):
         config = base_config()
@@ -205,7 +285,7 @@ class CheckFailureTests(unittest.TestCase):
                 mock.patch.object(
                     validator,
                     "run_checks",
-                    return_value=["frontend-0/tool-call: broken parser"],
+                    return_value=["frontend-0/text: broken engine output"],
                 ),
                 mock.patch.object(validator, "release_candidate") as release,
                 mock.patch.object(validator, "wait_for_release") as wait,
@@ -219,11 +299,88 @@ class CheckFailureTests(unittest.TestCase):
             self.assertEqual(result["outcome"], "rejected")
             self.assertEqual(
                 result["failures"],
-                ["frontend-0/tool-call: broken parser"],
+                ["frontend-0/text: broken engine output"],
             )
+
+    def test_experiment_failure_uses_no_verdict_outcome_and_exit_three(self):
+        config = base_config()
+        traffic = mock.Mock()
+        traffic.counts = validator.new_worker_counts(config)
+
+        with tempfile.TemporaryDirectory() as directory:
+            artifact_path = Path(directory)
+            with (
+                mock.patch("sys.argv", ["validator.py"]),
+                mock.patch.object(
+                    validator,
+                    "load_config",
+                    return_value=(config, "a" * 64),
+                ),
+                mock.patch.object(
+                    validator,
+                    "manifest",
+                    return_value={"model": "test-model"},
+                ),
+                mock.patch.object(
+                    validator,
+                    "create_artifact_bundle",
+                    return_value=artifact_path,
+                ),
+                mock.patch.object(validator.httpx, "Client"),
+                mock.patch.object(validator, "run_isolation"),
+                mock.patch.object(
+                    validator,
+                    "BackgroundTraffic",
+                    return_value=traffic,
+                ),
+                mock.patch.object(
+                    validator,
+                    "run_checks",
+                    side_effect=validator.ExperimentFailure("missing worker ID"),
+                ),
+                mock.patch.object(validator, "release_candidate") as release,
+            ):
+                outcome = validator.main()
+
+            self.assertEqual(outcome, 3)
+            release.assert_not_called()
+            result = json.loads((artifact_path / "result.json").read_text())
+            self.assertEqual(result["outcome"], "failed")
+            self.assertIn("missing worker ID", result["reason"])
 
 
 class AssertionTests(unittest.TestCase):
+    def test_text_equals_trimmed_accepts_formatting_whitespace(self):
+        result = {
+            "status": 200,
+            "text": "",
+            "json": {"choices": [{"message": {"content": "\n\nROLLOUT_OK "}}]},
+        }
+        expect = {
+            "status": 200,
+            "assertions": [
+                {
+                    "json_path": "choices.0.message.content",
+                    "equals_trimmed": "ROLLOUT_OK",
+                }
+            ],
+        }
+
+        validator.assert_expected("text", expect, result)
+
+    def test_body_not_contains_rejects_leaked_tool_markup(self):
+        result = {
+            "status": 200,
+            "text": '{"content":"<tool_call>"}',
+            "json": {},
+        }
+        expect = {
+            "status": 200,
+            "assertions": [{"body_not_contains": "<tool_call>"}],
+        }
+        with self.assertRaisesRegex(validator.ValidationFailure, "contains"):
+            validator.assert_expected("tool-call", expect, result)
+
     def test_structured_output_requires_exact_parsed_value(self):
         result = {
             "status": 200,

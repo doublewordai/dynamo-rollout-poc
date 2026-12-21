@@ -24,6 +24,10 @@ class ValidationFailure(Exception):
     pass
 
 
+class ExperimentFailure(Exception):
+    """The harness cannot make a trustworthy admission decision."""
+
+
 EVENTS: list[dict[str, Any]] = []
 EVENT_LOG_PATH: Path | None = None
 EVENT_LOCK = threading.Lock()
@@ -87,6 +91,14 @@ def validate_config(config: dict[str, Any]) -> None:
         "dynamo_image",
     ):
         require_string(metadata.get(field), f"metadata.{field}")
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", metadata["dynamo_commit"]):
+        raise ValidationFailure("metadata.dynamo_commit must be a full 40-character SHA")
+    if not re.fullmatch(
+        r"[^\s@]+@sha256:[0-9a-fA-F]{64}", metadata["dynamo_image"]
+    ):
+        raise ValidationFailure(
+            "metadata.dynamo_image must be an immutable @sha256 digest reference"
+        )
     if metadata["routing_mode"] not in {"kv", "round-robin"}:
         raise ValidationFailure(
             "metadata.routing_mode must be 'kv' or 'round-robin'"
@@ -203,7 +215,17 @@ def validate_config(config: dict[str, Any]) -> None:
 def validate_request_spec(value: Any, name: str) -> dict[str, Any]:
     spec = require_mapping(value, name)
     require_string(spec.get("endpoint"), f"{name}.endpoint")
-    require_mapping(spec.get("body"), f"{name}.body")
+    body = require_mapping(spec.get("body"), f"{name}.body")
+    if isinstance(body.get("messages"), list):
+        max_tokens = body.get("max_tokens")
+        if (
+            isinstance(max_tokens, bool)
+            or not isinstance(max_tokens, int)
+            or max_tokens <= 0
+        ):
+            raise ValidationFailure(
+                f"{name}.body.max_tokens must be a positive integer"
+            )
     return spec
 
 
@@ -297,9 +319,12 @@ def make_unique(body: dict[str, Any]) -> None:
 def parse_stream(
     config: dict[str, Any],
     response: httpx.Response,
-) -> tuple[str, str | None]:
+) -> tuple[str, str | None, bool, bool, str]:
     lines: list[str] = []
+    content: list[str] = []
     serving_worker: str | None = None
+    saw_done = False
+    saw_finish_reason = False
     for line in response.iter_lines():
         if not line:
             continue
@@ -308,13 +333,29 @@ def parse_stream(
             continue
         data = line.removeprefix("data:").strip()
         if data == "[DONE]":
+            saw_done = True
             continue
         try:
             payload = json.loads(data)
-        except json.JSONDecodeError:
-            continue
+        except json.JSONDecodeError as error:
+            raise ExperimentFailure("stream contains malformed JSON data") from error
         serving_worker = response_worker(config, response, payload) or serving_worker
-    return "\n".join(lines), serving_worker
+        try:
+            choice = payload["choices"][0]
+            delta_content = choice.get("delta", {}).get("content")
+            if isinstance(delta_content, str):
+                content.append(delta_content)
+            if choice.get("finish_reason") is not None:
+                saw_finish_reason = True
+        except (KeyError, IndexError, TypeError):
+            continue
+    return (
+        "".join(content),
+        serving_worker,
+        saw_done,
+        saw_finish_reason,
+        "\n".join(lines),
+    )
 
 
 def send_request(
@@ -334,12 +375,17 @@ def send_request(
     url = frontend["url"].rstrip("/") + request_spec["endpoint"]
     if request_spec.get("stream", False):
         with client.stream("POST", url, json=body) as response:
-            text, serving_worker = parse_stream(config, response)
+            text, serving_worker, saw_done, saw_finish_reason, raw_text = parse_stream(
+                config, response
+            )
             return {
                 "status": response.status_code,
                 "text": text,
                 "json": None,
                 "worker": serving_worker,
+                "stream_done": saw_done,
+                "stream_finish_reason": saw_finish_reason,
+                "raw_text": raw_text,
             }
 
     response = client.post(url, json=body)
@@ -376,6 +422,13 @@ def assert_expected(
                     f"{check_name}: response body does not contain {expected!r}"
                 )
             continue
+        if "body_not_contains" in rule:
+            unexpected = str(rule["body_not_contains"])
+            if unexpected in result["text"]:
+                raise ValidationFailure(
+                    f"{check_name}: response body contains {unexpected!r}"
+                )
+            continue
 
         path = require_string(rule.get("json_path"), f"{check_name}.json_path")
         try:
@@ -390,6 +443,12 @@ def assert_expected(
                 f"{check_name}: {path} expected {rule['equals']!r}, "
                 f"received {actual!r}"
             )
+        if "equals_trimmed" in rule:
+            if not isinstance(actual, str) or actual.strip() != rule["equals_trimmed"]:
+                raise ValidationFailure(
+                    f"{check_name}: trimmed {path} expected "
+                    f"{rule['equals_trimmed']!r}, received {actual!r}"
+                )
         if rule.get("non_empty") and (
             actual is None or not isinstance(actual, str) or not actual.strip()
         ):
@@ -453,8 +512,9 @@ def run_isolation(
             counts[frontend["name"]][probe_unpinned(client, config, frontend)] += 1
     emit(
         "info",
-        "isolation_passed",
+        "isolation_samples_passed",
         requests_per_frontend=attempts,
+        authoritative=False,
         worker_counts=plain_worker_counts(counts),
     )
 
@@ -532,14 +592,23 @@ def run_checks(
                     check,
                     pinned=True,
                 )
+                if check.get("stream", False) and result["status"] == 200:
+                    if not result.get("stream_done"):
+                        raise ExperimentFailure(
+                            f"{check['name']}: stream ended without [DONE]"
+                        )
+                    if not result.get("stream_finish_reason"):
+                        raise ExperimentFailure(
+                            f"{check['name']}: stream ended without a finish_reason"
+                        )
                 assert_expected(check["name"], check["expect"], result)
                 if check.get("require_candidate", True):
                     if result["worker"] is None:
-                        raise ValidationFailure(
+                        raise ExperimentFailure(
                             f"{check['name']}: response does not identify the serving worker"
                         )
                     if result["worker"] != candidate:
-                        raise ValidationFailure(
+                        raise ExperimentFailure(
                             f"{check['name']}: expected candidate {candidate}, "
                             f"received worker {result['worker']}"
                         )
@@ -551,7 +620,15 @@ def run_checks(
                     worker=result["worker"],
                     status=result["status"],
                 )
-            except (httpx.HTTPError, ValidationFailure) as error:
+            except httpx.HTTPError as error:
+                raise ExperimentFailure(
+                    f"{frontend['name']}/{check['name']}: request failed: {error}"
+                ) from error
+            except ExperimentFailure as error:
+                raise ExperimentFailure(
+                    f"{frontend['name']}/{check['name']}: {error}"
+                ) from error
+            except ValidationFailure as error:
                 message = str(error)
                 failures.append(f"{frontend['name']}/{check['name']}: {message}")
                 emit(
@@ -757,6 +834,10 @@ def main() -> int:
     timeout = config["request"]["timeout_seconds"]
     counts = new_worker_counts(config)
     background_counts: dict[str, dict[str, int]] = {}
+    isolation_evidence = {
+        "method": "sampled_client_probes",
+        "authoritative": False,
+    }
 
     try:
         with httpx.Client(timeout=timeout) as client:
@@ -776,6 +857,7 @@ def main() -> int:
                     "validation_rejected",
                     worker_id=str(config["candidate"]["worker_id"]),
                     failures=failures,
+                    isolation_evidence=isolation_evidence,
                     worker_counts=plain_worker_counts(counts),
                 )
                 write_results(
@@ -784,6 +866,7 @@ def main() -> int:
                     run_id,
                     "rejected",
                     failures=failures,
+                    isolation_evidence=isolation_evidence,
                     worker_counts=plain_worker_counts(counts),
                     background_worker_counts=background_counts,
                 )
@@ -807,13 +890,14 @@ def main() -> int:
             run_manifest,
             run_id,
             "accepted",
+            isolation_evidence=isolation_evidence,
             worker_counts=plain_worker_counts(counts),
             background_worker_counts=background_counts,
             post_release_worker_counts=post_release_counts,
         )
         return 0
 
-    except (httpx.HTTPError, ValidationFailure) as error:
+    except (httpx.HTTPError, ValidationFailure, ExperimentFailure) as error:
         emit(
             "error",
             "validation_failed",
@@ -827,10 +911,11 @@ def main() -> int:
             run_id,
             "failed",
             reason=str(error),
+            isolation_evidence=isolation_evidence,
             worker_counts=plain_worker_counts(counts),
             background_worker_counts=background_counts,
         )
-        return 1
+        return 3
     except Exception as error:
         emit(
             "error",
@@ -846,10 +931,11 @@ def main() -> int:
             "failed",
             reason=str(error),
             error_type=type(error).__name__,
+            isolation_evidence=isolation_evidence,
             worker_counts=plain_worker_counts(counts),
             background_worker_counts=background_counts,
         )
-        return 1
+        return 3
 
 
 if __name__ == "__main__":
