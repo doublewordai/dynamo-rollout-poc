@@ -6,3 +6,4 @@ config.yaml
 artifacts/
 
 tmp/
+repro/parser-mismatch/out/
