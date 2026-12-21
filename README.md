@@ -151,9 +151,9 @@ For each routing mode (KV, round-robin):
 - The existing worker serves throughout with no client-visible errors.
 - Show the emitted error logs or signals.
 
-Client probes establish sampled isolation only. To claim that zero unpinned
-requests reached the candidate, include authoritative frontend or worker
-counter snapshots in the published evidence.
+Client probes establish sampled isolation only. The authoritative count is the
+candidate's own generate-request counter, which the validator reads from the
+candidate's `/metrics` just before release (see `deploy/README.md`).
 
 **Reproducibility**
 
@@ -161,6 +161,14 @@ counter snapshots in the published evidence.
 - Model and engine
 - Hardware
 - Exact commands, so anyone can re-run it
+
+## Layout
+
+- `validator.py`, `config.example.yaml`: the validator and its checks.
+- `deploy/README.md`: how to run an experiment and what counts as a pass.
+- `harness/`: runs a whole case on one machine with one GPU (etcd, NATS, two
+  frontends, an incumbent and a held candidate) and counts leaks.
+- `repro/parser-mismatch/`: reproduces the frontend-owned parser limitation.
 
 ## Contributing
 
