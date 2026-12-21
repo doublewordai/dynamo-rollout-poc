@@ -29,6 +29,11 @@ class ExperimentFailure(Exception):
 
 
 EVENTS: list[dict[str, Any]] = []
+# Pinned requests whose response named the candidate as the serving worker.
+PINNED_SERVED = 0
+GENERATE_REQUESTS = re.compile(
+    r"^dynamo_component_requests_total\{([^}]*)\}\s+(\S+)$", re.MULTILINE
+)
 EVENT_LOG_PATH: Path | None = None
 EVENT_LOCK = threading.Lock()
 WorkerCounts = dict[str, Counter[str]]
@@ -579,6 +584,7 @@ def run_checks(
     config: dict[str, Any],
     counts: WorkerCounts,
 ) -> list[str]:
+    global PINNED_SERVED
     failures: list[str] = []
     candidate = str(config["candidate"]["worker_id"])
     for check in config["checks"]:
@@ -592,6 +598,8 @@ def run_checks(
                     check,
                     pinned=True,
                 )
+                if result["worker"] == candidate:
+                    PINNED_SERVED += 1
                 if check.get("stream", False) and result["status"] == 200:
                     if not result.get("stream_done"):
                         raise ExperimentFailure(
@@ -641,6 +649,56 @@ def run_checks(
                 )
             counts[frontend["name"]][probe_unpinned(client, config, frontend)] += 1
     return failures
+
+
+def candidate_generate_requests(
+    client: httpx.Client,
+    config: dict[str, Any],
+) -> int | None:
+    """Generate requests the candidate has handled, from its own /metrics."""
+    url = config["candidate"]["admin_url"].rstrip("/") + "/metrics"
+    try:
+        response = client.get(url)
+    except httpx.HTTPError:
+        return None
+    if response.status_code != 200:
+        return None
+    values = [
+        float(value)
+        for labels, value in GENERATE_REQUESTS.findall(response.text)
+        if 'dynamo_endpoint="generate"' in labels
+    ]
+    return int(sum(values)) if values else None
+
+
+def count_isolation(
+    client: httpx.Client,
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    """Check the held candidate served only the validator's pinned requests.
+
+    The candidate's request counter covers every request it handled since it
+    started, so this is authoritative for the whole pre-release interval up to
+    the moment it is read. Without the counter, fall back to the sampled probes.
+    """
+    served = candidate_generate_requests(client, config)
+    if served is None:
+        return {"method": "sampled_client_probes", "authoritative": False}
+    evidence = {
+        "method": "candidate_request_counter",
+        "authoritative": True,
+        "candidate_generate_requests": served,
+        "pinned_requests_served": PINNED_SERVED,
+        "unpinned_requests": served - PINNED_SERVED,
+    }
+    if served != PINNED_SERVED:
+        emit("error", "isolation_counted", **evidence)
+        raise ExperimentFailure(
+            f"held candidate handled {served} generate requests, but the "
+            f"validator's pinned requests account for {PINNED_SERVED}"
+        )
+    emit("info", "isolation_counted", **evidence)
+    return evidence
 
 
 def release_candidate(
@@ -804,10 +862,11 @@ def write_results(
 
 
 def main() -> int:
-    global EVENT_LOG_PATH
+    global EVENT_LOG_PATH, PINNED_SERVED
 
     EVENTS.clear()
     EVENT_LOG_PATH = None
+    PINNED_SERVED = 0
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="config.yaml")
     args = parser.parse_args()
@@ -850,6 +909,7 @@ def main() -> int:
             finally:
                 traffic.stop()
                 background_counts = plain_worker_counts(traffic.counts)
+            isolation_evidence = count_isolation(client, config)
 
             if failures:
                 emit(

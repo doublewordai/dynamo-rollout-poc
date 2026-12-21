@@ -138,10 +138,20 @@ The process exit codes preserve that distinction:
 - `2`: configuration or artifact setup failed; and
 - `3`: experiment failed without a trustworthy admission verdict.
 
-The built-in probes provide sampled isolation evidence. A claim of zero leaked
-requests requires authoritative per-worker server counters or logs covering the
-entire pre-release interval; add those snapshots to `external/` before publishing
-the run.
+The built-in probes provide sampled isolation evidence. For an authoritative
+count, the validator reads `dynamo_component_requests_total` for the generate
+endpoint from `<candidate.admin_url>/metrics` just before it calls
+`POST /engine/ready`, or before it exits with a rejection. That counter covers
+every request the candidate has handled since it started. The validator compares
+it with the pinned requests whose responses named the candidate:
+
+- equal: the `isolation_counted` event and `result.json` record
+  `"authoritative": true` and zero unpinned requests;
+- more: the validator exits `3` without releasing the candidate, because a held
+  candidate served traffic it should not have;
+- counter unavailable: the evidence stays `"authoritative": false`. Publish
+  per-worker server counters or logs in `external/` before claiming zero leaked
+  requests.
 
 ## Evidence package
 

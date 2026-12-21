@@ -472,6 +472,63 @@ class ReleaseTests(unittest.TestCase):
         )
 
 
+METRICS = """# TYPE dynamo_component_requests_total counter
+dynamo_component_requests_total{dynamo_endpoint="generate",worker_id="2a"} %d
+dynamo_component_requests_total{dynamo_endpoint="clear_kv_blocks",worker_id="2a"} 7
+"""
+
+
+class IsolationCounterTests(unittest.TestCase):
+    def setUp(self):
+        validator.EVENTS.clear()
+        validator.PINNED_SERVED = 0
+
+    def client(self, status, body=""):
+        return httpx.Client(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(status, text=body)
+            )
+        )
+
+    def test_counter_matching_pinned_requests_is_authoritative(self):
+        validator.PINNED_SERVED = 5
+        with self.client(200, METRICS % 5) as client:
+            evidence = validator.count_isolation(client, base_config())
+        self.assertTrue(evidence["authoritative"])
+        self.assertEqual(evidence["unpinned_requests"], 0)
+        self.assertEqual(evidence["candidate_generate_requests"], 5)
+
+    def test_extra_candidate_requests_are_an_experiment_failure(self):
+        validator.PINNED_SERVED = 5
+        with self.client(200, METRICS % 6) as client:
+            with self.assertRaisesRegex(validator.ExperimentFailure, "handled 6"):
+                validator.count_isolation(client, base_config())
+        self.assertEqual(validator.EVENTS[-1]["unpinned_requests"], 1)
+
+    def test_missing_metrics_falls_back_to_sampled_probes(self):
+        with self.client(404) as client:
+            evidence = validator.count_isolation(client, base_config())
+        self.assertEqual(
+            evidence,
+            {"method": "sampled_client_probes", "authoritative": False},
+        )
+
+    def test_pinned_requests_served_by_candidate_are_counted(self):
+        config = base_config()
+        config["checks"] = config["checks"][:1]
+        config["checks"][0]["require_candidate"] = False
+        responses = [
+            {"status": 200, "text": "", "json": {}, "worker": "1"},
+            {"status": 200, "text": "", "json": {}, "worker": "42"},
+        ]
+        with (
+            mock.patch.object(validator, "probe_unpinned", return_value="1"),
+            mock.patch.object(validator, "send_request", side_effect=responses),
+        ):
+            validator.run_checks(mock.Mock(), config, validator.new_worker_counts(config))
+        self.assertEqual(validator.PINNED_SERVED, 1)
+
+
 class ManifestTests(unittest.TestCase):
     def test_manifest_records_only_config_basename(self):
         with mock.patch.object(validator, "git_revision", return_value="c" * 40):
