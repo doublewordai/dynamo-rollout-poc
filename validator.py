@@ -468,6 +468,8 @@ def send_followup(
     frontend: dict[str, str],
     check: dict[str, Any],
     first: dict[str, Any],
+    *,
+    pinned: bool = True,
 ) -> dict[str, Any]:
     """Answer the first response's tool call and send the next turn.
 
@@ -494,7 +496,7 @@ def send_followup(
         config,
         frontend,
         {"endpoint": check["endpoint"], "body": body},
-        pinned=True,
+        pinned=pinned,
     )
     assert_expected(
         f"{check['name']}/followup",
