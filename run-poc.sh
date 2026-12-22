@@ -16,7 +16,8 @@ configure_rollout_environment "${rollout_root}"
 
 cd "${script_dir}"
 mkdir -p "${PYTHONPYCACHEPREFIX}" "${PIP_CACHE_DIR}" "${UV_CACHE_DIR}" \
-  "${XDG_CACHE_HOME}" "${HF_HOME}" "${TMPDIR}" "${rollout_root}/runs"
+  "${XDG_CACHE_HOME}" "${HF_HOME}" "${TORCH_HOME}" "${TRITON_CACHE_DIR}" \
+  "${CUDA_CACHE_PATH}" "${VLLM_CACHE_ROOT}" "${TMPDIR}" "${rollout_root}/runs"
 
 if [[ ! -f "${config_path}" ]]; then
   echo "Missing ${config_path}. Copy config.example.yaml and set the required values." >&2
