@@ -122,7 +122,7 @@ out of scope here, but the signals it needs are in scope.
 - [`deploy/README.md`](deploy/README.md) owns the validator configuration,
   admission outcomes, acceptance criteria and evidence-review policy.
 - [`harness/README.md`](harness/README.md) owns local end-to-end execution,
-  generated files and aggregate results.
+  generated files and sanitized aggregate evidence.
 - [`repro/parser-mismatch/`](repro/parser-mismatch/) owns the parser limitation
   reproducer.
 
@@ -130,11 +130,6 @@ Repo-managed run state defaults to the disposable `.rollout/` tree through
 `ROLLOUT_ROOT`. Caller-provided model, compiler and package cache locations are
 preserved and may therefore live outside that tree. The referenced runbooks
 document managed output paths where relevant.
-
-All generated state is contained under `ROLLOUT_ROOT`, which defaults to
-`.rollout/`: the local environment, case runs, parser reproduction output,
-Python and dependency caches, and temporary files. Set `ROLLOUT_ROOT` to move
-that single disposable tree.
 
 ## Contributing
 
