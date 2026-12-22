@@ -47,7 +47,11 @@ python3 harness/summarise.py  # writes .rollout/runs/aggregate.md
 ```
 
 `run_case.py` needs only `httpx` and runs with any Python that has it. It
-refuses to reuse an existing case directory.
+refuses to reuse an existing case directory. Each summary records source
+revisions, clean/dirty booleans, Python and package versions, content hashes for
+the installed Dynamo and vLLM distributions, and the `requirements.txt` hash.
+It does not record interpreter paths, checkout paths, environment variables,
+hostnames or operating-system inventory.
 
 No container image runs here, so the run metadata records
 `dynamo_image: source-build:<dynamo_commit>` instead of an image digest.
@@ -70,12 +74,21 @@ and the sampled probe count before and after release. Counter interpretation and
 its non-atomic boundary with release are defined once in
 [`deploy/README.md`](../deploy/README.md#acceptance-criteria).
 
-## Repository hygiene
+## Sanitized evidence
 
 `.rollout/` is git-ignored. The raw logs, `/metrics` snapshots and
 `summary.json` can contain local paths, private addresses and host details, so
-do not commit them. Add only reviewed aggregate tables, such as `summarise.py`
-output, and public code identifiers to version control.
+do not commit them. Build a path-free aggregate document instead:
+
+```bash
+python3 harness/evidence.py  # writes .rollout/runs/evidence.json
+```
+
+The document contains the run command with local paths replaced, source and
+runtime provenance, candidate/pinned/unexplained request counts, outcomes, and
+SHA-256 hashes for omitted raw files. The generator rejects common absolute
+paths and IP addresses in the output. Review the generated document before
+committing it.
 
 ## Limits
 

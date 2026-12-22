@@ -19,6 +19,7 @@ Environment:
   ROLLOUT_ROOT        repo-managed run state (default: <repo>/.rollout)
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -232,6 +233,57 @@ def git_head(path: str | None) -> str:
                           capture_output=True, text=True).stdout.strip()
 
 
+def git_clean(path: str) -> bool:
+    result = subprocess.run(
+        ["git", "-C", path, "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return not result.stdout
+
+
+def runtime_provenance(python: str) -> dict:
+    result = subprocess.run(
+        [python, str(REPO / "harness" / "provenance.py")],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(result.stdout)
+
+
+def file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def sanitized_command(args: argparse.Namespace) -> list[str]:
+    command = [
+        "python3",
+        "harness/run_case.py",
+        "--mode",
+        args.mode,
+        "--case",
+        args.case,
+        "--model",
+        args.model,
+        "--candidate-parser",
+        args.candidate_parser,
+        "--hardware",
+        args.hardware,
+    ]
+    if args.candidate_weights:
+        command.extend(
+            [
+                "--candidate-weights",
+                f"<weights>/{Path(args.candidate_weights).name}",
+            ]
+        )
+    if args.candidate_hf_overrides:
+        command.extend(["--candidate-hf-overrides", args.candidate_hf_overrides])
+    return command
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--mode", choices=["kv", "round-robin"], required=True)
@@ -283,6 +335,15 @@ def main() -> int:
                      "candidate_hf_overrides": args.candidate_hf_overrides,
                      "dynamo_commit": commit,
                      "poc_commit": git_head(str(REPO)),
+                     "hardware": args.hardware,
+                     "command": sanitized_command(args),
+                     "provenance": {
+                         "dynamo_source_clean": git_clean(os.environ["DYNAMO_TREE"]),
+                         "poc_source_clean": git_clean(str(REPO)),
+                         "dynamo_runtime": runtime_provenance(py),
+                         "validator_runtime": runtime_provenance(validator_py),
+                         "requirements_sha256": file_sha256(REPO / "requirements.txt"),
+                     },
                      "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
 
     base_env = {**os.environ, **runtime_env,
