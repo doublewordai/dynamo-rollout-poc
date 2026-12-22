@@ -70,12 +70,12 @@ and the sampled probe count before and after release. Counter interpretation and
 its non-atomic boundary with release are defined once in
 [`deploy/README.md`](../deploy/README.md#acceptance-criteria).
 
-## Publishing results
+## Repository hygiene
 
 `.rollout/` is git-ignored. The raw logs, `/metrics` snapshots and
 `summary.json` can contain local paths, private addresses and host details, so
-do not commit them. Publish aggregate tables, such as `summarise.py` output,
-and public code identifiers only.
+do not commit them. Add only reviewed aggregate tables, such as `summarise.py`
+output, and public code identifiers to version control.
 
 ## Limits
 

@@ -134,5 +134,5 @@ within that tree where relevant.
 
 Scripts and configs go in this repo through pull requests. Use
 conventional-commit titles, e.g. `feat(validator): add tool-call check`. Raw
-`.rollout/` data must not be committed; publish only reviewed, sanitized
-aggregate evidence.
+`.rollout/` data must not be committed; add only reviewed, sanitized aggregate
+evidence to version control.

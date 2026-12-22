@@ -199,8 +199,8 @@ to its `external/` directory:
 - the exact reproducible commands with secrets and private addresses replaced
   by descriptive placeholders.
 
-The entire `.rollout/` tree is ignored intentionally. Review and sanitize a run
-directory before copying it into a case-specific location for publication.
+The entire `.rollout/` tree is ignored intentionally. Review and sanitize any
+evidence before adding it to version control.
 
 ## Public-repository review
 
