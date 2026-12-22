@@ -14,7 +14,7 @@ import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 import yaml
@@ -26,6 +26,12 @@ class ValidationFailure(Exception):
 
 class ExperimentFailure(Exception):
     """The harness cannot make a trustworthy admission decision."""
+
+
+class IsolationFailure(ExperimentFailure):
+    def __init__(self, message: str, evidence: dict[str, Any]):
+        super().__init__(message)
+        self.evidence = evidence
 
 
 EVENTS: list[dict[str, Any]] = []
@@ -155,6 +161,10 @@ def validate_config(config: dict[str, Any]) -> None:
     if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts <= 0:
         raise ValidationFailure(
             "isolation.requests_per_frontend must be a positive integer"
+        )
+    if not isinstance(isolation.get("require_server_counter"), bool):
+        raise ValidationFailure(
+            "isolation.require_server_counter must be true or false"
         )
 
     background = require_mapping(
@@ -690,7 +700,14 @@ def count_isolation(
     """
     served = candidate_generate_requests(client, config)
     if served is None:
-        return {"method": "sampled_client_probes", "authoritative": False}
+        evidence = {"method": "sampled_client_probes", "authoritative": False}
+        if config["isolation"]["require_server_counter"]:
+            emit("error", "isolation_counter_unavailable", **evidence)
+            raise IsolationFailure(
+                "candidate generate-request counter is required but unavailable",
+                evidence,
+            )
+        return evidence
     evidence = {
         "method": "candidate_request_counter",
         "authoritative": True,
@@ -702,9 +719,10 @@ def count_isolation(
     }
     if served != PINNED_SERVED:
         emit("error", "isolation_counted", **evidence)
-        raise ExperimentFailure(
+        raise IsolationFailure(
             f"held candidate handled {served} generate requests, but the "
-            f"validator's pinned requests account for {PINNED_SERVED}"
+            f"validator's pinned requests account for {PINNED_SERVED}",
+            evidence,
         )
     emit("info", "isolation_counted", **evidence)
     return evidence
@@ -714,6 +732,7 @@ def release_candidate(
     client: httpx.Client,
     config: dict[str, Any],
     release: dict[str, Any] | None = None,
+    checkpoint: Callable[[], None] | None = None,
 ) -> float:
     if release is None:
         release = new_release_evidence(config)
@@ -726,6 +745,8 @@ def release_candidate(
         request_started_at=utc_now(),
     )
     emit("info", "release_attempted", worker_id=str(candidate))
+    if checkpoint is not None:
+        checkpoint()
     response = client.post(url, json={"worker_id": candidate})
     release["response_status"] = response.status_code
     if response.status_code != 200:
@@ -752,6 +773,8 @@ def release_candidate(
         worker_id=str(candidate),
         request_elapsed_ms=round((time.monotonic() - started) * 1000, 2),
     )
+    if checkpoint is not None:
+        checkpoint()
     return started
 
 
@@ -841,13 +864,36 @@ def new_release_evidence(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def failure_outcome(release: dict[str, Any]) -> str:
-    if release["state"] == "release_state_unknown":
-        return "release_state_unknown"
-    if release["state"] == "released_observation_incomplete":
-        return "released_observation_incomplete"
-    if release["state"] == "released_observed":
-        return "released_observed_with_error"
-    return "failed"
+    if release["state"] == "not_attempted":
+        return "held_no_verdict"
+    return "released_unconfirmed"
+
+
+def prior_ambiguous_release(
+    config: dict[str, Any], current_artifact: Path
+) -> dict[str, str] | None:
+    candidate = str(config["candidate"]["worker_id"])
+    root = Path(config["artifacts_dir"])
+    for result_path in sorted(root.glob("*/result.json")):
+        if result_path.parent == current_artifact:
+            continue
+        try:
+            result = json.loads(result_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        release = result.get("release", {})
+        if str(release.get("worker_id")) != candidate:
+            continue
+        if release.get("state") not in {
+            "release_state_unknown",
+            "released_observation_incomplete",
+        }:
+            continue
+        return {
+            "run_id": str(result.get("run_id", "unknown")),
+            "state": str(release["state"]),
+        }
+    return None
 
 
 def git_revision() -> str | None:
@@ -882,8 +928,16 @@ def manifest(
 
 def write_json_atomic(path: Path, value: dict[str, Any]) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+    with temporary.open("w") as stream:
+        stream.write(json.dumps(value, indent=2, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
     temporary.replace(path)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def create_artifact_bundle(
@@ -969,7 +1023,30 @@ def main() -> int:
     }
     release = new_release_evidence(config)
 
+    def checkpoint_release() -> None:
+        write_results(
+            artifact_path,
+            run_manifest,
+            run_id,
+            "released_unconfirmed",
+            isolation_evidence=isolation_evidence,
+            worker_counts=plain_worker_counts(counts),
+            background_worker_counts=background_counts,
+            release=release,
+        )
+
     try:
+        prior = prior_ambiguous_release(config, artifact_path)
+        if prior is not None:
+            release.update(
+                state=prior["state"],
+                prior_run_id=prior["run_id"],
+                rerun_blocked=True,
+            )
+            raise ExperimentFailure(
+                "candidate has an ambiguous prior release; use a fresh worker "
+                "or reconcile that run before retrying"
+            )
         with httpx.Client(timeout=timeout) as client:
             run_isolation(client, config, counts)
 
@@ -995,7 +1072,7 @@ def main() -> int:
                     artifact_path,
                     run_manifest,
                     run_id,
-                    "rejected",
+                    "held_rejected",
                     failures=failures,
                     isolation_evidence=isolation_evidence,
                     worker_counts=plain_worker_counts(counts),
@@ -1004,7 +1081,12 @@ def main() -> int:
                 )
                 return 1
 
-            release_started = release_candidate(client, config, release)
+            release_started = release_candidate(
+                client,
+                config,
+                release,
+                checkpoint_release,
+            )
             post_release_counts = wait_for_release(
                 client,
                 config,
@@ -1022,7 +1104,7 @@ def main() -> int:
             artifact_path,
             run_manifest,
             run_id,
-            "accepted",
+            "released_confirmed",
             isolation_evidence=isolation_evidence,
             worker_counts=plain_worker_counts(counts),
             background_worker_counts=background_counts,
@@ -1032,6 +1114,8 @@ def main() -> int:
         return 0
 
     except (httpx.HTTPError, ValidationFailure, ExperimentFailure) as error:
+        if isinstance(error, IsolationFailure):
+            isolation_evidence = error.evidence
         emit(
             "error",
             "validation_failed",

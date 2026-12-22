@@ -7,7 +7,7 @@ from harness import leak_check, summarise
 
 
 class HarnessReleaseStateTests(unittest.TestCase):
-    def write_run(self, root: Path, release_state: str) -> Path:
+    def write_run(self, root: Path, outcome: str, release_state: str) -> Path:
         run = root / "case"
         artifacts = run / "validator-artifacts" / "bundle"
         artifacts.mkdir(parents=True)
@@ -17,21 +17,25 @@ class HarnessReleaseStateTests(unittest.TestCase):
                     "case": "case",
                     "candidate_worker_id": "42",
                     "validator_exit": 3,
-                    "validator_outcome": release_state,
+                    "validator_outcome": outcome,
                 }
             )
         )
         (run / "probe.jsonl").write_text("")
         (run / "validator.stdout.jsonl").write_text("")
         (artifacts / "result.json").write_text(
-            json.dumps({"outcome": release_state, "release": {"state": release_state}})
+            json.dumps({"outcome": outcome, "release": {"state": release_state}})
         )
         return run
 
     def test_unknown_release_is_not_reported_as_held(self):
         with tempfile.TemporaryDirectory() as directory:
             result = leak_check.main(
-                self.write_run(Path(directory), "release_state_unknown")
+                self.write_run(
+                    Path(directory),
+                    "released_unconfirmed",
+                    "release_state_unknown",
+                )
             )
 
         self.assertEqual(result["release_state"], "release_state_unknown")
@@ -41,7 +45,9 @@ class HarnessReleaseStateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             result = leak_check.main(
                 self.write_run(
-                    Path(directory), "released_observation_incomplete"
+                    Path(directory),
+                    "released_unconfirmed",
+                    "released_observation_incomplete",
                 )
             )
 
@@ -52,10 +58,10 @@ class HarnessReleaseStateTests(unittest.TestCase):
             summarise.outcome(
                 {
                     "validator_exit": 3,
-                    "validator_outcome": "released_observation_incomplete",
+                    "validator_outcome": "released_unconfirmed",
                 }
             ),
-            "released observation incomplete",
+            "released unconfirmed",
         )
 
 

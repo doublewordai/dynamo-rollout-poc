@@ -133,25 +133,37 @@ exception as a failed experiment, not as evidence of acceptance or rejection.
 
 The process exit codes preserve that distinction:
 
-- `0`: candidate accepted and released;
-- `1`: candidate conclusively rejected and left held;
+- `0`: `released_confirmed`;
+- `1`: `held_rejected`;
 - `2`: configuration or artifact setup failed; and
-- `3`: experiment failed without a trustworthy admission verdict.
+- `3`: `held_no_verdict` or `released_unconfirmed`.
+
+The top-level `outcome` is the operational verdict:
+
+- `held_rejected`: checks conclusively rejected the candidate before release;
+- `held_no_verdict`: validation stopped before release without a conclusive
+  rejection;
+- `released_confirmed`: release was acknowledged and observed through both
+  frontends;
+- `released_unconfirmed`: release was attempted, but acknowledgement or
+  frontend observation was incomplete.
 
 The `release.state` field makes exit `3` actionable:
 
 - `not_attempted`: no release request was sent;
 - `release_state_unknown`: a release request was sent, but no trustworthy
   acknowledgement was received. Do not assume the candidate is held and do not
-  retry unless the upstream endpoint is known to be idempotent;
+  retry automatically;
 - `released_observation_incomplete`: the worker acknowledged release, but one or
   more frontends had not routed an unpinned request to it when validation ended;
 - `released_observed`: the worker acknowledged release and both frontends
   observed it.
 
-Only `not_attempted` together with a conclusive rejection establishes that the
-candidate remained held. Treat the other non-success states as requiring
-operator investigation.
+The validator writes and flushes a conservative `released_unconfirmed`
+checkpoint before sending the release request, then replaces it after
+acknowledgement and final observation. A later run against the same worker is
+blocked when retained artifacts contain an ambiguous release. Use a fresh
+worker or reconcile the earlier run instead of retrying blindly.
 
 The built-in probes provide sampled isolation evidence. For an authoritative
 count, the validator reads `dynamo_component_requests_total` for the generate
@@ -165,11 +177,12 @@ it with the pinned requests whose responses named the candidate:
   unpinned requests. That is, zero unpinned requests are server-counted through
   the final pre-release snapshot. The snapshot and `POST /engine/ready` are not
   atomic, so a request arriving between them is not counted;
-- more: the validator exits `3` without releasing the candidate, because a held
-  candidate served traffic it should not have;
-- counter unavailable: the evidence stays `"authoritative": false`. Publish
-  per-worker server counters or logs in `external/` before claiming zero leaked
-  requests.
+- more: the validator records `held_no_verdict` and exits `3` without releasing
+  the candidate, because a held candidate served unexplained traffic;
+- counter unavailable with `isolation.require_server_counter: true`: the
+  validator records `held_no_verdict` and exits `3` without releasing;
+- counter unavailable with strict mode disabled: the evidence remains sampled
+  and cannot establish server-counted isolation.
 
 ## Evidence package
 

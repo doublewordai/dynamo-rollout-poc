@@ -29,7 +29,10 @@ def base_config():
             "header": None,
             "json_path": "nvext.worker_id.decode_worker_id",
         },
-        "isolation": {"requests_per_frontend": 2},
+        "isolation": {
+            "requests_per_frontend": 2,
+            "require_server_counter": True,
+        },
         "background_traffic": {"interval_seconds": 0.1},
         "release": {"timeout_seconds": 10, "poll_interval_seconds": 0.01},
         "artifacts_dir": "artifacts",
@@ -109,6 +112,14 @@ class ConfigTests(unittest.TestCase):
         config = base_config()
         config["artifacts_dir"] = "../outside"
         with self.assertRaisesRegex(validator.ValidationFailure, "artifacts_dir"):
+            validator.validate_config(config)
+
+    def test_requires_explicit_server_counter_policy(self):
+        config = base_config()
+        del config["isolation"]["require_server_counter"]
+        with self.assertRaisesRegex(
+            validator.ValidationFailure, "require_server_counter"
+        ):
             validator.validate_config(config)
 
 
@@ -297,6 +308,15 @@ class CheckFailureTests(unittest.TestCase):
                     "run_checks",
                     return_value=["frontend-0/text: broken engine output"],
                 ),
+                mock.patch.object(
+                    validator,
+                    "count_isolation",
+                    return_value={
+                        "method": "candidate_request_counter",
+                        "authoritative": True,
+                        "unpinned_requests": 0,
+                    },
+                ),
                 mock.patch.object(validator, "release_candidate") as release,
                 mock.patch.object(validator, "wait_for_release") as wait,
             ):
@@ -306,7 +326,7 @@ class CheckFailureTests(unittest.TestCase):
             release.assert_not_called()
             wait.assert_not_called()
             result = json.loads((artifact_path / "result.json").read_text())
-            self.assertEqual(result["outcome"], "rejected")
+            self.assertEqual(result["outcome"], "held_rejected")
             self.assertEqual(result["release"]["state"], "not_attempted")
             self.assertFalse(result["release"]["attempted"])
             self.assertEqual(
@@ -357,7 +377,7 @@ class CheckFailureTests(unittest.TestCase):
             self.assertEqual(outcome, 3)
             release.assert_not_called()
             result = json.loads((artifact_path / "result.json").read_text())
-            self.assertEqual(result["outcome"], "failed")
+            self.assertEqual(result["outcome"], "held_no_verdict")
             self.assertEqual(result["release"]["state"], "not_attempted")
             self.assertIn("missing worker ID", result["reason"])
 
@@ -466,6 +486,85 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(release["state"], "released_observation_incomplete")
         self.assertEqual(release["acknowledged_worker_id"], "42")
         self.assertTrue(release["ready"])
+
+    def test_connection_loss_before_worker_is_released_unconfirmed(self):
+        release = validator.new_release_evidence(base_config())
+        checkpoints = []
+        client = mock.Mock()
+        request = httpx.Request("POST", "http://candidate/engine/ready")
+        client.post.side_effect = httpx.ConnectError(
+            "connection lost before delivery", request=request
+        )
+
+        with self.assertRaises(httpx.ConnectError):
+            validator.release_candidate(
+                client,
+                base_config(),
+                release,
+                lambda: checkpoints.append(dict(release)),
+            )
+
+        self.assertEqual(release["state"], "release_state_unknown")
+        self.assertEqual(validator.failure_outcome(release), "released_unconfirmed")
+        self.assertEqual(checkpoints[-1]["state"], "release_state_unknown")
+
+    def test_response_loss_after_worker_applies_release_is_unconfirmed(self):
+        release = validator.new_release_evidence(base_config())
+        worker = {"released": False}
+
+        def handler(request):
+            worker["released"] = True
+            raise httpx.ReadError("response lost", request=request)
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            with self.assertRaises(httpx.ReadError):
+                validator.release_candidate(client, base_config(), release)
+
+        self.assertTrue(worker["released"])
+        self.assertEqual(release["state"], "release_state_unknown")
+        self.assertEqual(validator.failure_outcome(release), "released_unconfirmed")
+
+    def test_crash_checkpoint_precedes_release_request(self):
+        release = validator.new_release_evidence(base_config())
+        client = mock.Mock()
+
+        def crash():
+            raise RuntimeError("simulated crash before request")
+
+        with self.assertRaisesRegex(RuntimeError, "before request"):
+            validator.release_candidate(
+                client, base_config(), release, checkpoint=crash
+            )
+
+        client.post.assert_not_called()
+        self.assertEqual(release["state"], "release_state_unknown")
+
+    def test_crash_after_release_keeps_acknowledged_checkpoint_state(self):
+        release = validator.new_release_evidence(base_config())
+        worker = {"released": False}
+        checkpoint_states = []
+
+        def handler(request):
+            worker["released"] = True
+            return httpx.Response(200, json={"worker_id": 42, "ready": True})
+
+        def checkpoint():
+            checkpoint_states.append(release["state"])
+            if len(checkpoint_states) == 2:
+                raise RuntimeError("simulated crash after release")
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            with self.assertRaisesRegex(RuntimeError, "after release"):
+                validator.release_candidate(
+                    client, base_config(), release, checkpoint=checkpoint
+                )
+
+        self.assertTrue(worker["released"])
+        self.assertEqual(
+            checkpoint_states,
+            ["release_state_unknown", "released_observation_incomplete"],
+        )
+        self.assertEqual(release["state"], "released_observation_incomplete")
 
     def test_both_frontends_use_same_release_clock(self):
         release = validator.new_release_evidence(base_config())
@@ -586,7 +685,7 @@ class ReleaseTests(unittest.TestCase):
         return exit_code, result
 
     def test_ambiguous_release_is_recorded_as_unknown(self):
-        def fail_release(client, config, release):
+        def fail_release(client, config, release, checkpoint):
             release.update(attempted=True, state="release_state_unknown")
             request = httpx.Request("POST", "http://candidate/engine/ready")
             raise httpx.ReadTimeout("acknowledgement lost", request=request)
@@ -594,11 +693,11 @@ class ReleaseTests(unittest.TestCase):
         exit_code, result = self.run_failed_release(fail_release)
 
         self.assertEqual(exit_code, 3)
-        self.assertEqual(result["outcome"], "release_state_unknown")
+        self.assertEqual(result["outcome"], "released_unconfirmed")
         self.assertTrue(result["release"]["attempted"])
 
     def test_acknowledged_release_observation_failure_is_not_held(self):
-        def acknowledge(client, config, release):
+        def acknowledge(client, config, release, checkpoint):
             release.update(
                 attempted=True,
                 state="released_observation_incomplete",
@@ -613,9 +712,37 @@ class ReleaseTests(unittest.TestCase):
         )
 
         self.assertEqual(exit_code, 3)
-        self.assertEqual(result["outcome"], "released_observation_incomplete")
+        self.assertEqual(result["outcome"], "released_unconfirmed")
         self.assertEqual(
             result["release"]["state"], "released_observation_incomplete"
+        )
+
+    def test_ambiguous_prior_run_blocks_rerun_for_same_worker(self):
+        config = base_config()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prior = root / "prior-run"
+            current = root / "current-run"
+            prior.mkdir()
+            current.mkdir()
+            config["artifacts_dir"] = str(root)
+            (prior / "result.json").write_text(
+                json.dumps(
+                    {
+                        "run_id": "prior-id",
+                        "outcome": "released_unconfirmed",
+                        "release": {
+                            "worker_id": "42",
+                            "state": "release_state_unknown",
+                        },
+                    }
+                )
+            )
+
+            found = validator.prior_ambiguous_release(config, current)
+
+        self.assertEqual(
+            found, {"run_id": "prior-id", "state": "release_state_unknown"}
         )
 
 
@@ -649,17 +776,30 @@ class IsolationCounterTests(unittest.TestCase):
     def test_extra_candidate_requests_are_an_experiment_failure(self):
         validator.PINNED_SERVED = 5
         with self.client(200, METRICS % 6) as client:
-            with self.assertRaisesRegex(validator.ExperimentFailure, "handled 6"):
+            with self.assertRaisesRegex(
+                validator.IsolationFailure, "handled 6"
+            ) as caught:
                 validator.count_isolation(client, base_config())
         self.assertEqual(validator.EVENTS[-1]["unpinned_requests"], 1)
+        self.assertEqual(caught.exception.evidence["unpinned_requests"], 1)
 
     def test_missing_metrics_falls_back_to_sampled_probes(self):
+        config = base_config()
+        config["isolation"]["require_server_counter"] = False
         with self.client(404) as client:
-            evidence = validator.count_isolation(client, base_config())
+            evidence = validator.count_isolation(client, config)
         self.assertEqual(
             evidence,
             {"method": "sampled_client_probes", "authoritative": False},
         )
+
+    def test_missing_required_counter_is_no_verdict(self):
+        with self.client(404) as client:
+            with self.assertRaisesRegex(
+                validator.IsolationFailure, "counter is required"
+            ) as caught:
+                validator.count_isolation(client, base_config())
+        self.assertFalse(caught.exception.evidence["authoritative"])
 
     def test_pinned_requests_served_by_candidate_are_counted(self):
         config = base_config()
@@ -714,7 +854,7 @@ class ArtifactTests(unittest.TestCase):
                 bundle,
                 run_manifest,
                 "test-run-id",
-                "rejected",
+                "held_rejected",
                 failures=["broken parser"],
             )
 
@@ -724,7 +864,7 @@ class ArtifactTests(unittest.TestCase):
             log = (bundle / "validator.jsonl").read_text().splitlines()
             self.assertEqual(json.loads(log[0])["event"], "check_failed")
             result = json.loads((bundle / "result.json").read_text())
-            self.assertEqual(result["outcome"], "rejected")
+            self.assertEqual(result["outcome"], "held_rejected")
             self.assertTrue((bundle / "external" / "README.txt").is_file())
 
 
