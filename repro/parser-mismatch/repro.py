@@ -109,8 +109,9 @@ def seen_workers(port, n=12):
 
 
 def main():
-    shutil.rmtree(OUT, ignore_errors=True)
-    OUT.mkdir(parents=True)
+    if OUT.exists() and any(OUT.iterdir()):
+        sys.exit(f"{OUT} is not empty; set OUT to a new directory or empty it yourself")
+    OUT.mkdir(parents=True, exist_ok=True)
     result = {"model": MODEL}
     try:
         start("etcd", [ETCD, "--data-dir", str(OUT / "etcd"), "--listen-client-urls", "http://127.0.0.1:23790",

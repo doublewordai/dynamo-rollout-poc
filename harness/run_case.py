@@ -20,6 +20,7 @@ Environment:
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -182,23 +183,31 @@ def main() -> int:
                          "'{\"rms_norm_eps\": 1.0}' (engine fault, same model card)")
     ap.add_argument("--config", default=str(REPO / "config.example.yaml"),
                     help="validator config template")
-    ap.add_argument("--dynamo-image", required=True,
-                    help="image digest reference recorded in the run metadata")
-    ap.add_argument("--hardware", default="unspecified")
+    ap.add_argument("--hardware", default="unspecified",
+                    help="free-text label recorded in the run metadata; keep it generic")
     ap.add_argument("--out", default=str(REPO / "results"))
     args = ap.parse_args()
 
     py = os.environ["DYNAMO_PYTHON"]
     validator_py = os.environ.get("VALIDATOR_PYTHON", sys.executable)
-    out = Path(args.out).resolve() / args.case
+    commit = git_head(os.environ.get("DYNAMO_TREE"))
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        sys.exit("DYNAMO_TREE must point at the Dynamo checkout DYNAMO_PYTHON was built from")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.case):
+        sys.exit("--case must be a single name of letters, digits, '.', '_' or '-'")
+    root = Path(args.out).resolve()
+    out = root / args.case
+    if out.parent != root:
+        sys.exit(f"--case must name a directory directly under {root}")
     if out.exists():
-        shutil.rmtree(out)
+        sys.exit(f"{out} already exists; pick another --case or remove it yourself")
     out.mkdir(parents=True)
     summary: dict = {"case": args.case, "mode": args.mode, "model": args.model,
                      "candidate_parser": args.candidate_parser,
-                     "candidate_weights": args.candidate_weights,
+                     # Name only: a full local path is host detail.
+                     "candidate_weights": args.candidate_weights and Path(args.candidate_weights).name,
                      "candidate_hf_overrides": args.candidate_hf_overrides,
-                     "dynamo_commit": git_head(os.environ.get("DYNAMO_TREE")),
+                     "dynamo_commit": commit,
                      "poc_commit": git_head(str(REPO)),
                      "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
 
@@ -280,7 +289,8 @@ def main() -> int:
                "FRONTEND_1_URL": f"http://127.0.0.1:{FRONTENDS[1][1]}",
                "CANDIDATE_WORKER_ID": cand_id, "CANDIDATE_ADMIN_URL": admin,
                "MODEL": args.model, "DYNAMO_COMMIT": summary["dynamo_commit"],
-               "DYNAMO_IMAGE": args.dynamo_image, "ENGINE": "vllm",
+               # No image runs here: the workers come from a source build.
+               "DYNAMO_IMAGE": f"source-build:{commit}", "ENGINE": "vllm",
                "HARDWARE": args.hardware, "ROUTING_MODE": args.mode}
         t0 = time.time()
         v = subprocess.run([validator_py, str(REPO / "validator.py"), "--config", str(cfg)],

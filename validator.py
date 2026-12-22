@@ -98,11 +98,17 @@ def validate_config(config: dict[str, Any]) -> None:
         require_string(metadata.get(field), f"metadata.{field}")
     if not re.fullmatch(r"[0-9a-fA-F]{40}", metadata["dynamo_commit"]):
         raise ValidationFailure("metadata.dynamo_commit must be a full 40-character SHA")
-    if not re.fullmatch(
-        r"[^\s@]+@sha256:[0-9a-fA-F]{64}", metadata["dynamo_image"]
-    ):
+    image = metadata["dynamo_image"]
+    if image.startswith("source-build:"):
+        # A run from a local build executes no image; it names the commit instead.
+        if image.removeprefix("source-build:") != metadata["dynamo_commit"]:
+            raise ValidationFailure(
+                "metadata.dynamo_image source-build:<sha> must match metadata.dynamo_commit"
+            )
+    elif not re.fullmatch(r"[^\s@]+@sha256:[0-9a-fA-F]{64}", image):
         raise ValidationFailure(
-            "metadata.dynamo_image must be an immutable @sha256 digest reference"
+            "metadata.dynamo_image must be an immutable @sha256 digest reference "
+            "or source-build:<dynamo_commit>"
         )
     if metadata["routing_mode"] not in {"kv", "round-robin"}:
         raise ValidationFailure(
@@ -678,8 +684,9 @@ def count_isolation(
     """Check the held candidate served only the validator's pinned requests.
 
     The candidate's request counter covers every request it handled since it
-    started, so this is authoritative for the whole pre-release interval up to
-    the moment it is read. Without the counter, fall back to the sampled probes.
+    started, up to the moment it is read. Reading it and POST /engine/ready are
+    not atomic, so the count is complete through this snapshot only. Without
+    the counter, fall back to the sampled probes.
     """
     served = candidate_generate_requests(client, config)
     if served is None:
@@ -687,6 +694,8 @@ def count_isolation(
     evidence = {
         "method": "candidate_request_counter",
         "authoritative": True,
+        "scope": "complete_through_snapshot",
+        "snapshot_at": utc_now(),
         "candidate_generate_requests": served,
         "pinned_requests_served": PINNED_SERVED,
         "unpinned_requests": served - PINNED_SERVED,

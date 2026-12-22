@@ -89,7 +89,7 @@ Change only the routing mode or candidate fault named by the case.
 
 For every case:
 
-1. Verify the configured Dynamo commit and immutable image digest.
+1. Verify the configured Dynamo commit and immutable image digest, or `source-build:<commit>` for a run from a local build.
 2. Start both frontends and the ready incumbent worker.
 3. Start a fresh candidate and confirm `/health` reports the startup hold.
 4. Set `ROUTING_MODE` and the other configuration variables for the case.
@@ -146,7 +146,10 @@ every request the candidate has handled since it started. The validator compares
 it with the pinned requests whose responses named the candidate:
 
 - equal: the `isolation_counted` event and `result.json` record
-  `"authoritative": true` and zero unpinned requests;
+  `"authoritative": true`, `"scope": "complete_through_snapshot"` and zero
+  unpinned requests. That is, zero unpinned requests are server-counted through
+  the final pre-release snapshot. The snapshot and `POST /engine/ready` are not
+  atomic, so a request arriving between them is not counted;
 - more: the validator exits `3` without releasing the candidate, because a held
   candidate served traffic it should not have;
 - counter unavailable: the evidence stays `"authoritative": false`. Publish
@@ -160,7 +163,7 @@ the evidence package for the case; add the following sanitized external evidence
 to its `external/` directory:
 
 - the generated validator JSON result and JSONL event log;
-- the Dynamo commit and immutable image digest;
+- the Dynamo commit and immutable image digest, or `source-build:<commit>`;
 - the validator commit;
 - model, engine, parser and routing-mode descriptions;
 - a non-identifying hardware description, such as GPU model and count;

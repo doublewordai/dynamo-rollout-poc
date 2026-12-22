@@ -112,6 +112,16 @@ class ConfigTests(unittest.TestCase):
             validator.validate_config(config)
 
 
+class SourceBuildImageTests(unittest.TestCase):
+    def test_source_build_must_name_the_recorded_commit(self):
+        config = base_config()
+        config["metadata"]["dynamo_image"] = "source-build:" + "a" * 40
+        validator.validate_config(config)
+        config["metadata"]["dynamo_image"] = "source-build:" + "c" * 40
+        with self.assertRaisesRegex(validator.ValidationFailure, "must match"):
+            validator.validate_config(config)
+
+
 class RequestTests(unittest.TestCase):
     def test_prepare_nvext_requests_attribution_and_pins_candidate(self):
         body = {"nvext": {"extra_fields": ["timing"]}}
@@ -495,6 +505,7 @@ class IsolationCounterTests(unittest.TestCase):
         with self.client(200, METRICS % 5) as client:
             evidence = validator.count_isolation(client, base_config())
         self.assertTrue(evidence["authoritative"])
+        self.assertEqual(evidence["scope"], "complete_through_snapshot")
         self.assertEqual(evidence["unpinned_requests"], 0)
         self.assertEqual(evidence["candidate_generate_requests"], 5)
 

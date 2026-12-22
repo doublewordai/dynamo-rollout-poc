@@ -31,23 +31,26 @@ export DYNAMO_PYTHON=/path/to/dynamo-venv/bin/python
 export DYNAMO_TREE=/path/to/dynamo-checkout       # records the commit SHA
 export ETCD_BIN=/path/to/etcd NATS_BIN=/path/to/nats-server
 export VALIDATOR_PYTHON=.venv/bin/python           # has requirements.txt
-IMAGE='registry.example/dynamo@sha256:<digest of the image built from that commit>'
 
 # Healthy candidate: expect release.
-python3 harness/run_case.py --mode kv --case kv-good --dynamo-image "$IMAGE"
+python3 harness/run_case.py --mode kv --case kv-good
 
 # Engine fault, same model card: expect the candidate to stay held.
-python3 harness/run_case.py --mode kv --case kv-enginefault --dynamo-image "$IMAGE" \
+python3 harness/run_case.py --mode kv --case kv-enginefault \
   --candidate-hf-overrides '{"rms_norm_eps": 1.0}'
 
 # Wrong weights under the same model name: expect the candidate to stay held.
-python3 harness/run_case.py --mode round-robin --case rr-wrongweights --dynamo-image "$IMAGE" \
+python3 harness/run_case.py --mode round-robin --case rr-wrongweights \
   --candidate-weights /path/to/Qwen3-0.6B-Base
 
 python3 harness/summarise.py results
 ```
 
-`run_case.py` needs only `httpx` and runs with any Python that has it.
+`run_case.py` needs only `httpx` and runs with any Python that has it. It
+refuses to reuse an existing case directory.
+
+No container image runs here, so the run metadata records
+`dynamo_image: source-build:<dynamo_commit>` instead of an image digest.
 
 ## Evidence
 
@@ -67,9 +70,17 @@ Each case writes `results/<case>/`:
   generate endpoint. It covers every request the worker handled, so it is
   authoritative. The harness reads it after the probe has run against the held
   candidate for 10 seconds, and the validator reads it again just before
-  release.
+  release. The count is complete through that last snapshot; reading it and
+  `POST /engine/ready` are not atomic.
 - **Probe:** the harness's probe requests served by the candidate, split at the
   validator's `candidate_released` event. This is a sample.
+
+## Publishing results
+
+`results/` is git-ignored. The raw logs, `/metrics` snapshots and
+`summary.json` can contain local paths, private addresses and host details, so
+do not commit them. Publish aggregate tables, such as `summarise.py` output,
+and public code identifiers only.
 
 ## Limits
 
