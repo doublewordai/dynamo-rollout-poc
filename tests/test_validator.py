@@ -35,7 +35,7 @@ def base_config():
         },
         "background_traffic": {"interval_seconds": 0.1},
         "release": {"timeout_seconds": 10, "poll_interval_seconds": 0.01},
-        "artifacts_dir": "artifacts",
+        "artifacts_dir": ".rollout/artifacts",
         "traffic_probe": {
             "endpoint": "/v1/chat/completions",
             "body": {"model": "test-model", "messages": [], "max_tokens": 16},
@@ -108,7 +108,7 @@ class ConfigTests(unittest.TestCase):
                 ):
                     validator.load_config(str(path))
 
-    def test_rejects_artifact_directory_outside_working_tree(self):
+    def test_rejects_artifact_directory_outside_rollout_root(self):
         config = base_config()
         config["artifacts_dir"] = "../outside"
         with self.assertRaisesRegex(validator.ValidationFailure, "artifacts_dir"):

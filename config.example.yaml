@@ -42,8 +42,8 @@ release:
   timeout_seconds: 30
   poll_interval_seconds: 0.25
 
-# Keep all generated run bundles under one relative directory.
-artifacts_dir: artifacts
+# Keep all generated run bundles under ROLLOUT_ROOT (default: .rollout).
+artifacts_dir: ${ROLLOUT_ROOT}/runs
 
 traffic_probe:
   endpoint: /v1/chat/completions

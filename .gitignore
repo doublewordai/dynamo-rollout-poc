@@ -1,11 +1,7 @@
-.venv/
+.rollout/
 __pycache__/
 .DS_Store
 *.py[cod]
 config.yaml
-artifacts/
 
 tmp/
-repro/parser-mismatch/out/
-results/
-artifacts-*/

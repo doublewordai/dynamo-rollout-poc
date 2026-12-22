@@ -3,7 +3,23 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from harness import leak_check, summarise
+from harness import leak_check, run_case, summarise
+
+
+class RuntimeLayoutTests(unittest.TestCase):
+    def test_runtime_environment_stays_under_rollout_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / ".rollout"
+            environment = run_case.runtime_environment(root)
+
+            self.assertEqual(environment["ROLLOUT_ROOT"], str(root))
+            for name, value in environment.items():
+                if name != "ROLLOUT_ROOT":
+                    Path(value).relative_to(root)
+            self.assertEqual(
+                environment["PYTHONPYCACHEPREFIX"], str(root / "cache/python")
+            )
+            self.assertEqual(environment["TMPDIR"], str(root / "tmp"))
 
 
 class HarnessReleaseStateTests(unittest.TestCase):

@@ -170,8 +170,13 @@ candidate's `/metrics` just before release (see `deploy/README.md`).
   frontends, an incumbent and a held candidate) and counts leaks.
 - `repro/parser-mismatch/`: reproduces the frontend-owned parser limitation.
 
+All generated state is contained under `ROLLOUT_ROOT`, which defaults to
+`.rollout/`: the local environment, case runs, parser reproduction output,
+Python and dependency caches, and temporary files. Set `ROLLOUT_ROOT` to move
+that single disposable tree.
+
 ## Contributing
 
-Scripts, configs and results go in this repo through pull requests. Use
+Scripts and configs go in this repo through pull requests. Use
 conventional-commit titles, e.g. `feat(validator): add tool-call check`. Raw
-results should be committed next to a short write-up of each run.
+sanitized aggregate evidence rather than raw `.rollout/` run data.

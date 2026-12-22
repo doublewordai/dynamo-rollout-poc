@@ -30,7 +30,7 @@ ID, writes a validator config from `config.example.yaml`, and runs
 export DYNAMO_PYTHON=/path/to/dynamo-venv/bin/python
 export DYNAMO_TREE=/path/to/dynamo-checkout       # records the commit SHA
 export ETCD_BIN=/path/to/etcd NATS_BIN=/path/to/nats-server
-export VALIDATOR_PYTHON=.venv/bin/python           # has requirements.txt
+export VALIDATOR_PYTHON=.rollout/env/bin/python    # created by ./run-tests.sh
 
 # Healthy candidate: expect release.
 python3 harness/run_case.py --mode kv --case kv-good
@@ -43,7 +43,7 @@ python3 harness/run_case.py --mode kv --case kv-enginefault \
 python3 harness/run_case.py --mode round-robin --case rr-wrongweights \
   --candidate-weights /path/to/Qwen3-0.6B-Base
 
-python3 harness/summarise.py results
+python3 harness/summarise.py  # writes .rollout/runs/aggregate.md
 ```
 
 `run_case.py` needs only `httpx` and runs with any Python that has it. It
@@ -54,7 +54,7 @@ No container image runs here, so the run metadata records
 
 ## Evidence
 
-Each case writes `results/<case>/`:
+Each case writes `.rollout/runs/<case>/` by default:
 
 - `summary.json`: worker IDs, validator outcome and release state, exit code,
   and health before and after;
@@ -78,7 +78,7 @@ Each case writes `results/<case>/`:
 
 ## Publishing results
 
-`results/` is git-ignored. The raw logs, `/metrics` snapshots and
+`.rollout/` is git-ignored. The raw logs, `/metrics` snapshots and
 `summary.json` can contain local paths, private addresses and host details, so
 do not commit them. Publish aggregate tables, such as `summarise.py` output,
 and public code identifiers only.

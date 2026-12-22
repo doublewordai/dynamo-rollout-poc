@@ -51,11 +51,12 @@ export ROUTING_MODE=kv  # or round-robin
 Every request asks Dynamo to return `nvext.worker_id`, and the validator checks
 `nvext.worker_id.decode_worker_id` against the candidate.
 
-Each invocation creates one self-contained directory under `artifacts/`, named
+Each invocation creates one self-contained directory under
+`${ROLLOUT_ROOT:-.rollout}/runs/`, named
 with its UTC start time, routing mode and run ID:
 
 ```text
-artifacts/<timestamp>-<routing-mode>-<run-id>/
+.rollout/runs/<timestamp>-<routing-mode>-<run-id>/
 ├── manifest.json
 ├── result.json
 ├── validator.jsonl
@@ -200,7 +201,7 @@ to its `external/` directory:
 - the exact reproducible commands with secrets and private addresses replaced
   by descriptive placeholders.
 
-The entire `artifacts/` tree is ignored intentionally. Review and sanitize a run
+The entire `.rollout/` tree is ignored intentionally. Review and sanitize a run
 directory before copying it into a case-specific location for publication.
 
 ## Public-repository review

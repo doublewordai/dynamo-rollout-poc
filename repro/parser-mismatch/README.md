@@ -20,7 +20,8 @@ Needs one GPU with about 9 GB free, a venv with `ai-dynamo` and vLLM, and the
 ```bash
 DYNAMO_PYTHON=/path/to/venv/bin/python \
 ETCD_BIN=/path/to/etcd NATS_BIN=/path/to/nats-server \
-python3 repro.py   # needs httpx; exits 1 when the divergence reproduces
+python3 repro.py   # writes .rollout/repro/parser-mismatch
+                  # needs httpx; exits 1 when the divergence reproduces
 ```
 
 ## Steps and expected output

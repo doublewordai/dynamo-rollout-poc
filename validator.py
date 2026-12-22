@@ -43,6 +43,31 @@ GENERATE_REQUESTS = re.compile(
 EVENT_LOG_PATH: Path | None = None
 EVENT_LOCK = threading.Lock()
 WorkerCounts = dict[str, Counter[str]]
+REPO = Path(__file__).resolve().parent
+
+
+def rollout_root() -> Path:
+    root = Path(os.environ.get("ROLLOUT_ROOT", ".rollout"))
+    if not root.is_absolute():
+        root = REPO / root
+    return root.resolve()
+
+
+def artifact_root(value: str) -> Path:
+    path = Path(value)
+    if not path.is_absolute():
+        path = REPO / path
+    path = path.resolve()
+    root = rollout_root()
+    try:
+        path.relative_to(root)
+    except ValueError as error:
+        raise ValidationFailure(
+            f"artifacts_dir must be inside ROLLOUT_ROOT ({root})"
+        ) from error
+    if path == root:
+        raise ValidationFailure("artifacts_dir must be below ROLLOUT_ROOT")
+    return path
 
 
 def utc_now() -> str:
@@ -182,15 +207,8 @@ def validate_config(config: dict[str, Any]) -> None:
         "release.poll_interval_seconds",
     )
 
-    artifacts_dir = Path(require_string(config.get("artifacts_dir"), "artifacts_dir"))
-    if (
-        artifacts_dir.is_absolute()
-        or artifacts_dir == Path(".")
-        or ".." in artifacts_dir.parts
-    ):
-        raise ValidationFailure(
-            "artifacts_dir must be a relative directory without '..'"
-        )
+    artifacts_dir = require_string(config.get("artifacts_dir"), "artifacts_dir")
+    config["artifacts_dir"] = str(artifact_root(artifacts_dir))
     validate_request_spec(config.get("traffic_probe"), "traffic_probe")
 
     checks = config.get("checks")
