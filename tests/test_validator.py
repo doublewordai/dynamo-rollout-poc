@@ -720,12 +720,13 @@ class ReleaseTests(unittest.TestCase):
     def test_ambiguous_prior_run_blocks_rerun_for_same_worker(self):
         config = base_config()
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            prior = root / "prior-run"
-            current = root / "current-run"
-            prior.mkdir()
-            current.mkdir()
-            config["artifacts_dir"] = str(root)
+            rollout = Path(directory) / ".rollout"
+            runs = rollout / "runs"
+            prior = runs / "prior-case" / "validator-artifacts" / "prior-run"
+            current = runs / "current-case" / "validator-artifacts" / "current-run"
+            prior.mkdir(parents=True)
+            current.mkdir(parents=True)
+            config["artifacts_dir"] = str(current.parent)
             (prior / "result.json").write_text(
                 json.dumps(
                     {
@@ -739,7 +740,8 @@ class ReleaseTests(unittest.TestCase):
                 )
             )
 
-            found = validator.prior_ambiguous_release(config, current)
+            with mock.patch.dict("os.environ", {"ROLLOUT_ROOT": str(rollout)}):
+                found = validator.prior_ambiguous_release(config, current)
 
         self.assertEqual(
             found, {"run_id": "prior-id", "state": "release_state_unknown"}

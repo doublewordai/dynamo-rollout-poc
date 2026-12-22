@@ -40,6 +40,7 @@ INCUMBENT_SYS, CANDIDATE_SYS = 9101, 9102
 GOOD_PARSER = "hermes"
 
 procs: list[tuple[str, subprocess.Popen]] = []
+ARTIFACTS_TEMPLATE_LINE = "artifacts_dir: ${ROLLOUT_ROOT}/runs"
 
 
 class HarnessInterrupted(Exception):
@@ -70,6 +71,26 @@ def runtime_environment(root: Path) -> dict[str, str]:
     for path in set(paths.values()):
         Path(path).mkdir(parents=True, exist_ok=True)
     return {name: str(path) for name, path in paths.items()}
+
+
+def render_case_config(template: str, artifacts: Path) -> str:
+    if template.count(ARTIFACTS_TEMPLATE_LINE) != 1:
+        raise ValueError(
+            "validator config must contain exactly one canonical artifacts_dir line"
+        )
+    replacement = f"artifacts_dir: {json.dumps(str(artifacts))}"
+    return template.replace(ARTIFACTS_TEMPLATE_LINE, replacement)
+
+
+def record_validator_result(summary: dict, artifacts: Path) -> None:
+    result_files = list(artifacts.glob("*/result.json"))
+    if len(result_files) != 1:
+        raise RuntimeError(
+            f"expected one validator result under {artifacts}, found {len(result_files)}"
+        )
+    result = json.loads(result_files[0].read_text())
+    summary["validator_outcome"] = result.get("outcome")
+    summary["release_state"] = result.get("release", {}).get("state")
 
 
 def log(msg: str) -> None:
@@ -325,8 +346,7 @@ def main() -> int:
 
         cfg = out / "config.yaml"
         artifacts = out / "validator-artifacts"
-        cfg.write_text(Path(args.config).read_text().replace(
-            "artifacts_dir: ${{ROLLOUT_ROOT}}/runs", f"artifacts_dir: {artifacts}"))
+        cfg.write_text(render_case_config(Path(args.config).read_text(), artifacts))
         env = {**base_env,
                "FRONTEND_0_URL": f"http://127.0.0.1:{FRONTENDS[0][1]}",
                "FRONTEND_1_URL": f"http://127.0.0.1:{FRONTENDS[1][1]}",
@@ -342,14 +362,8 @@ def main() -> int:
         (out / "validator.stderr.txt").write_text(v.stderr)
         summary["validator_exit"] = v.returncode
         summary["validator_seconds"] = round(time.time() - t0, 1)
-        if artifacts.exists():
-            result_files = list(artifacts.glob("*/result.json"))
-            if len(result_files) == 1:
-                validator_result = json.loads(result_files[0].read_text())
-                summary["validator_outcome"] = validator_result.get("outcome")
-                summary["release_state"] = validator_result.get("release", {}).get(
-                    "state"
-                )
+        if v.returncode != 2 or artifacts.exists():
+            record_validator_result(summary, artifacts)
         summary["candidate_health_after"] = httpx.get(f"{admin}/health", timeout=5).json()
         log(f"validator exit {v.returncode}")
 

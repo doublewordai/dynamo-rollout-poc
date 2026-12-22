@@ -21,6 +21,44 @@ class RuntimeLayoutTests(unittest.TestCase):
             )
             self.assertEqual(environment["TMPDIR"], str(root / "tmp"))
 
+    def test_case_config_writes_artifacts_directly_under_case(self):
+        artifacts = Path("/rollout/runs/kv-good/validator-artifacts")
+        template = "metadata: {}\nartifacts_dir: ${ROLLOUT_ROOT}/runs\n"
+
+        rendered = run_case.render_case_config(template, artifacts)
+
+        self.assertIn(f'artifacts_dir: "{artifacts}"', rendered)
+        self.assertNotIn("${ROLLOUT_ROOT}", rendered)
+
+    def test_case_config_rejects_a_changed_artifact_template(self):
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            run_case.render_case_config("artifacts_dir: somewhere-else\n", Path("run"))
+
+    def test_validator_result_populates_exact_summary_outcome(self):
+        with tempfile.TemporaryDirectory() as directory:
+            artifacts = Path(directory) / "validator-artifacts"
+            bundle = artifacts / "bundle"
+            bundle.mkdir(parents=True)
+            (bundle / "result.json").write_text(
+                json.dumps(
+                    {
+                        "outcome": "released_unconfirmed",
+                        "release": {"state": "release_state_unknown"},
+                    }
+                )
+            )
+            summary = {}
+
+            run_case.record_validator_result(summary, artifacts)
+
+        self.assertEqual(summary["validator_outcome"], "released_unconfirmed")
+        self.assertEqual(summary["release_state"], "release_state_unknown")
+
+    def test_missing_validator_result_fails_explicitly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(RuntimeError, "expected one"):
+                run_case.record_validator_result({}, Path(directory))
+
 
 class HarnessReleaseStateTests(unittest.TestCase):
     def write_run(self, root: Path, outcome: str, release_state: str) -> Path:

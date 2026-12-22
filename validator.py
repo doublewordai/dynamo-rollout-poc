@@ -891,8 +891,8 @@ def prior_ambiguous_release(
     config: dict[str, Any], current_artifact: Path
 ) -> dict[str, str] | None:
     candidate = str(config["candidate"]["worker_id"])
-    root = Path(config["artifacts_dir"])
-    for result_path in sorted(root.glob("*/result.json")):
+    root = rollout_root() / "runs"
+    for result_path in sorted(root.rglob("result.json")):
         if result_path.parent == current_artifact:
             continue
         try:
