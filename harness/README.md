@@ -65,16 +65,10 @@ Each case writes `.rollout/runs/<case>/` by default:
 - `validator.stdout.jsonl` and `validator-artifacts/`: the validator's events
   and evidence bundle.
 
-`leak_check.py <case dir>` gives two independent leak counts:
-
-- **Server:** the candidate's own `dynamo_component_requests_total` for the
-  generate endpoint. It covers every request the worker handled, so it is
-  authoritative. The harness reads it after the probe has run against the held
-  candidate for 10 seconds, and the validator reads it again just before
-  release. The count is complete through that last snapshot; reading it and
-  `POST /engine/ready` are not atomic.
-- **Probe:** the harness's probe requests served by the candidate, split at the
-  validator's `candidate_released` event. This is a sample.
+`leak_check.py <case dir>` reports the authoritative candidate server counter
+and the sampled probe count before and after release. Counter interpretation and
+its non-atomic boundary with release are defined once in
+[`deploy/README.md`](../deploy/README.md#acceptance-criteria).
 
 ## Publishing results
 
@@ -85,8 +79,6 @@ and public code identifiers only.
 
 ## Limits
 
-- The incumbent always uses the `hermes` tool-call parser. Changing the
-  candidate's parser with `--candidate-parser` is not a valid rejection case;
-  see the parser limitation in the top-level README and
-  `repro/parser-mismatch/`.
+- Candidate-local parser mismatch is not a valid rejection case; see the
+  dedicated [`repro/parser-mismatch/`](../repro/parser-mismatch/).
 - Ports are fixed, so run one case at a time.

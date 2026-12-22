@@ -101,11 +101,9 @@ For every case:
 Do not reuse a released candidate for a rejection case. Each candidate process
 must start with a new worker identity and a fresh startup hold.
 
-Candidate-local tool and reasoning parser settings are not a valid negative case
-for this shared-frontend experiment. Parsing is frontend-owned, and a frontend
-that already loaded the incumbent's model card may never exercise the candidate's
-parser setting. The tool-call check covers behavior exposed by each frontend,
-not the candidate's local parser configuration.
+Do not use candidate-local parser settings as a negative case. They are
+frontend-owned; the limitation and its reproducer live in
+[`repro/parser-mismatch/`](../repro/parser-mismatch/).
 
 ## Acceptance criteria
 

@@ -90,22 +90,18 @@ Useful details from #19602:
 - reasoning parsing
 - invalid requests are rejected cleanly
 
-**Outcomes**
-
-- **Pass:** the validator calls `POST /engine/ready` and the candidate joins
-  routing.
-- **Fail:** the candidate stays held and the existing worker keeps serving.
+**Outcomes:** the validator distinguishes conclusive rejection, failure without
+a verdict, confirmed release and unconfirmed release. The operational contract
+and exit codes are defined in [`deploy/README.md`](deploy/README.md).
 
 **Failure cases:** wrong weights or a deliberately broken engine configuration.
 Both faults are observable through a shared frontend and must leave the candidate
 held.
 
-**Known limitation:** tool and reasoning parsing happen in the frontend, not in
-an individual worker. A candidate-local parser mismatch therefore cannot be
-validated reliably through a frontend that already loaded the incumbent's model
-card. The tool-call check validates the behavior exposed by each frontend; it
-does not prove that a candidate-local parser configuration is correct. A direct
-worker test can diagnose that configuration, but tests a different request path.
+**Known limitation:** tool and reasoning parsing are frontend-owned, so the
+shared-frontend checks cannot prove candidate-local parser compatibility. The
+mechanism and reproducer are documented in
+[`repro/parser-mismatch/`](repro/parser-mismatch/).
 
 **Observability (must have):** a failed validation must emit error logs and
 signals that alerting can be built on. They must name the worker, the check
@@ -121,62 +117,22 @@ out of scope here, but the signals it needs are in scope.
 - disaggregated prefill/decode
 - Kubernetes discovery and the operator gate
 
-## Evidence to report
+## Run and evaluate
 
-For each routing mode (KV, round-robin):
+- [`deploy/README.md`](deploy/README.md) owns the validator configuration,
+  admission outcomes, acceptance criteria and evidence-review policy.
+- [`harness/README.md`](harness/README.md) owns local end-to-end execution,
+  generated files and aggregate results.
+- [`repro/parser-mismatch/`](repro/parser-mismatch/) owns the parser limitation
+  reproducer.
 
-**Isolation**
-
-- Zero unpinned requests reach the held candidate through either frontend.
-  Report the request counts per worker.
-- Pinned validation requests reach the candidate through the shared frontend.
-
-**Release**
-
-- After `POST /engine/ready`, both frontends route unpinned traffic to the
-  candidate without a restart.
-- Report the time from release to the first unpinned request on the
-  candidate.
-
-**Correctness**
-
-- Per-check pass/fail for the candidate.
-- Every check passes before release.
-
-**Failure path**
-
-- With wrong weights or a broken engine configuration, a pinned capability
-  check fails and the validator does not release the candidate.
-- The candidate receives no unpinned traffic.
-- The existing worker serves throughout with no client-visible errors.
-- Show the emitted error logs or signals.
-
-Client probes establish sampled isolation only. The authoritative count is the
-candidate's own generate-request counter, which the validator reads from the
-candidate's `/metrics` just before release (see `deploy/README.md`).
-
-**Reproducibility**
-
-- Dynamo commit
-- Model and engine
-- Hardware
-- Exact commands, so anyone can re-run it
-
-## Layout
-
-- `validator.py`, `config.example.yaml`: the validator and its checks.
-- `deploy/README.md`: how to run an experiment and what counts as a pass.
-- `harness/`: runs a whole case on one machine with one GPU (etcd, NATS, two
-  frontends, an incumbent and a held candidate) and counts leaks.
-- `repro/parser-mismatch/`: reproduces the frontend-owned parser limitation.
-
-All generated state is contained under `ROLLOUT_ROOT`, which defaults to
-`.rollout/`: the local environment, case runs, parser reproduction output,
-Python and dependency caches, and temporary files. Set `ROLLOUT_ROOT` to move
-that single disposable tree.
+All generated state is contained under `ROLLOUT_ROOT`, which defaults to the
+single disposable `.rollout/` tree. The referenced runbooks document paths
+within that tree where relevant.
 
 ## Contributing
 
 Scripts and configs go in this repo through pull requests. Use
 conventional-commit titles, e.g. `feat(validator): add tool-call check`. Raw
-sanitized aggregate evidence rather than raw `.rollout/` run data.
+`.rollout/` data must not be committed; publish only reviewed, sanitized
+aggregate evidence.
