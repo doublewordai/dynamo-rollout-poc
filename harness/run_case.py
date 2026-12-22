@@ -59,6 +59,10 @@ def runtime_environment(root: Path) -> dict[str, str]:
         "UV_CACHE_DIR": cache / "uv",
         "XDG_CACHE_HOME": cache / "xdg",
         "HF_HOME": cache / "huggingface",
+        "TORCH_HOME": cache / "torch",
+        "TRITON_CACHE_DIR": cache / "triton",
+        "CUDA_CACHE_PATH": cache / "cuda",
+        "VLLM_CACHE_ROOT": cache / "vllm",
         "TMPDIR": root / "tmp",
         "TMP": root / "tmp",
         "TEMP": root / "tmp",
@@ -221,6 +225,7 @@ def main() -> int:
     rollout_root = configured_root.resolve()
     runtime_env = runtime_environment(rollout_root)
     os.environ.update(runtime_env)
+    sys.pycache_prefix = runtime_env["PYTHONPYCACHEPREFIX"]
     py = os.environ["DYNAMO_PYTHON"]
     validator_py = os.environ.get("VALIDATOR_PYTHON", sys.executable)
     commit = git_head(os.environ.get("DYNAMO_TREE"))

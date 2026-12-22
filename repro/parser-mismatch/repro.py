@@ -51,6 +51,10 @@ RUNTIME_ENV = {
     "UV_CACHE_DIR": str(CACHE / "uv"),
     "XDG_CACHE_HOME": str(CACHE / "xdg"),
     "HF_HOME": str(CACHE / "huggingface"),
+    "TORCH_HOME": str(CACHE / "torch"),
+    "TRITON_CACHE_DIR": str(CACHE / "triton"),
+    "CUDA_CACHE_PATH": str(CACHE / "cuda"),
+    "VLLM_CACHE_ROOT": str(CACHE / "vllm"),
     "TMPDIR": str(ROLLOUT_ROOT / "tmp"),
     "TMP": str(ROLLOUT_ROOT / "tmp"),
     "TEMP": str(ROLLOUT_ROOT / "tmp"),
@@ -58,6 +62,7 @@ RUNTIME_ENV = {
 for runtime_path in set(RUNTIME_ENV.values()):
     Path(runtime_path).mkdir(parents=True, exist_ok=True)
 os.environ.update(RUNTIME_ENV)
+sys.pycache_prefix = RUNTIME_ENV["PYTHONPYCACHEPREFIX"]
 A, B = 8100, 8101
 ENV = {**os.environ, **RUNTIME_ENV, "ETCD_ENDPOINTS": "http://127.0.0.1:23790", "NATS_SERVER": "nats://127.0.0.1:42220"}
 ENV.pop("VIRTUAL_ENV", None)
