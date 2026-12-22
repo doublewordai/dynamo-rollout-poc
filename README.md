@@ -131,6 +131,11 @@ Repo-managed run state defaults to the disposable `.rollout/` tree through
 preserved and may therefore live outside that tree. The referenced runbooks
 document managed output paths where relevant.
 
+All generated state is contained under `ROLLOUT_ROOT`, which defaults to
+`.rollout/`: the local environment, case runs, parser reproduction output,
+Python and dependency caches, and temporary files. Set `ROLLOUT_ROOT` to move
+that single disposable tree.
+
 ## Contributing
 
 Scripts and configs go in this repo through pull requests. Use

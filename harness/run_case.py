@@ -105,6 +105,32 @@ def record_validator_result(summary: dict, artifacts: Path) -> None:
     summary["release_state"] = result.get("release", {}).get("state")
 
 
+class HarnessInterrupted(Exception):
+    pass
+
+
+def interrupt_handler(signum, _frame) -> None:
+    raise HarnessInterrupted(f"received signal {signum}")
+
+
+def runtime_environment(root: Path) -> dict[str, str]:
+    cache = root / "cache"
+    paths = {
+        "ROLLOUT_ROOT": root,
+        "PYTHONPYCACHEPREFIX": cache / "python",
+        "PIP_CACHE_DIR": cache / "pip",
+        "UV_CACHE_DIR": cache / "uv",
+        "XDG_CACHE_HOME": cache / "xdg",
+        "HF_HOME": cache / "huggingface",
+        "TMPDIR": root / "tmp",
+        "TMP": root / "tmp",
+        "TEMP": root / "tmp",
+    }
+    for path in set(paths.values()):
+        Path(path).mkdir(parents=True, exist_ok=True)
+    return {name: str(path) for name, path in paths.items()}
+
+
 def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 

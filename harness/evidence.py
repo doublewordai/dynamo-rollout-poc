@@ -4,10 +4,24 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
 
+REPO = Path(__file__).resolve().parent.parent
+
+
+def default_results() -> Path:
+    root = Path(os.environ.get("ROLLOUT_ROOT", str(REPO / ".rollout")))
+    if not root.is_absolute():
+        root = REPO / root
+    return root / "runs"
+
+
+cache_root = default_results().parent / "cache" / "python"
+cache_root.mkdir(parents=True, exist_ok=True)
+sys.pycache_prefix = str(cache_root)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from leak_check import main as leak_check  # noqa: E402
 
@@ -135,18 +149,17 @@ def build(results: Path) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("results", nargs="?", default="results")
-    parser.add_argument("--output")
+    parser.add_argument("results", nargs="?", type=Path, default=default_results())
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    document = build(Path(args.results))
+    document = build(args.results)
     encoded = json.dumps(document, indent=2, sort_keys=True) + "\n"
-    if args.output:
-        output = Path(args.output)
-        temporary = output.with_suffix(output.suffix + ".tmp")
-        temporary.write_text(encoded)
-        temporary.replace(output)
-    else:
-        print(encoded, end="")
+    output = args.output or args.results / "evidence.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output.with_suffix(output.suffix + ".tmp")
+    temporary.write_text(encoded)
+    temporary.replace(output)
+    print(encoded, end="")
 
 
 if __name__ == "__main__":
