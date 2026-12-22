@@ -713,11 +713,21 @@ def count_isolation(
 def release_candidate(
     client: httpx.Client,
     config: dict[str, Any],
+    release: dict[str, Any] | None = None,
 ) -> float:
+    if release is None:
+        release = new_release_evidence(config)
     url = config["candidate"]["admin_url"].rstrip("/") + "/engine/ready"
     candidate = worker_id(config["candidate"]["worker_id"])
     started = time.monotonic()
+    release.update(
+        attempted=True,
+        state="release_state_unknown",
+        request_started_at=utc_now(),
+    )
+    emit("info", "release_attempted", worker_id=str(candidate))
     response = client.post(url, json={"worker_id": candidate})
+    release["response_status"] = response.status_code
     if response.status_code != 200:
         raise ValidationFailure(
             f"release returned {response.status_code}: {response.text[:500]}"
@@ -730,6 +740,12 @@ def release_candidate(
         raise ValidationFailure(f"release response names another worker: {payload}")
     if payload.get("ready") is not True:
         raise ValidationFailure(f"release did not report ready=true: {payload}")
+    release.update(
+        state="released_observation_incomplete",
+        acknowledged_at=utc_now(),
+        acknowledged_worker_id=str(payload["worker_id"]),
+        ready=True,
+    )
     emit(
         "info",
         "candidate_released",
@@ -743,7 +759,11 @@ def wait_for_release(
     client: httpx.Client,
     config: dict[str, Any],
     release_started: float,
+    release: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, int]]:
+    if release is None:
+        release = new_release_evidence(config)
+        release.update(attempted=True, state="released_observation_incomplete")
     candidate = str(config["candidate"]["worker_id"])
     timeout = config["release"]["timeout_seconds"]
     interval = config["release"]["poll_interval_seconds"]
@@ -755,6 +775,7 @@ def wait_for_release(
     while pending and time.monotonic() < deadline:
         for name, frontend in list(pending.items()):
             attempts[name] += 1
+            release["frontends"][name]["attempts"] = attempts[name]
             result = send_request(
                 client,
                 config,
@@ -766,27 +787,67 @@ def wait_for_release(
             if result["status"] == 200 and result["worker"] is not None:
                 counts[name][result["worker"]] += 1
             if result["status"] == 200 and result["worker"] == candidate:
+                elapsed_ms = round(
+                    (time.monotonic() - release_started) * 1000,
+                    2,
+                )
+                release["frontends"][name].update(
+                    observed=True,
+                    observed_at=utc_now(),
+                    elapsed_ms=elapsed_ms,
+                )
                 emit(
                     "info",
                     "release_observed",
                     frontend=name,
                     worker_id=candidate,
                     attempts=attempts[name],
-                    elapsed_ms=round(
-                        (time.monotonic() - release_started) * 1000,
-                        2,
-                    ),
+                    elapsed_ms=elapsed_ms,
                 )
                 del pending[name]
         if pending:
             time.sleep(interval)
 
     if pending:
+        release["pending_frontends"] = sorted(pending)
+        emit(
+            "error",
+            "release_observation_incomplete",
+            worker_id=candidate,
+            pending_frontends=release["pending_frontends"],
+        )
         raise ValidationFailure(
             f"candidate {candidate} did not receive unpinned traffic through "
             f"{', '.join(sorted(pending))} within {timeout}s"
         )
+    release.update(
+        state="released_observed",
+        observed_at=utc_now(),
+        pending_frontends=[],
+    )
     return plain_worker_counts(counts)
+
+
+def new_release_evidence(config: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "attempted": False,
+        "state": "not_attempted",
+        "worker_id": str(config["candidate"]["worker_id"]),
+        "frontends": {
+            frontend["name"]: {"observed": False, "attempts": 0}
+            for frontend in config["frontends"]
+        },
+    }
+
+
+def failure_outcome(release: dict[str, Any]) -> str:
+    if release["state"] == "release_state_unknown":
+        return "release_state_unknown"
+    if release["state"] == "released_observation_incomplete":
+        return "released_observation_incomplete"
+    if release["state"] == "released_observed":
+        return "released_observed_with_error"
+    return "failed"
 
 
 def git_revision() -> str | None:
@@ -860,7 +921,7 @@ def write_results(
     write_json_atomic(
         artifact_path / "result.json",
         {
-            "schema_version": 1,
+            "schema_version": 2,
             "run_id": run_id,
             "outcome": outcome,
             "manifest": run_manifest,
@@ -906,6 +967,7 @@ def main() -> int:
         "method": "sampled_client_probes",
         "authoritative": False,
     }
+    release = new_release_evidence(config)
 
     try:
         with httpx.Client(timeout=timeout) as client:
@@ -938,14 +1000,16 @@ def main() -> int:
                     isolation_evidence=isolation_evidence,
                     worker_counts=plain_worker_counts(counts),
                     background_worker_counts=background_counts,
+                    release=release,
                 )
                 return 1
 
-            release_started = release_candidate(client, config)
+            release_started = release_candidate(client, config, release)
             post_release_counts = wait_for_release(
                 client,
                 config,
                 release_started,
+                release,
             )
 
         emit(
@@ -963,6 +1027,7 @@ def main() -> int:
             worker_counts=plain_worker_counts(counts),
             background_worker_counts=background_counts,
             post_release_worker_counts=post_release_counts,
+            release=release,
         )
         return 0
 
@@ -972,17 +1037,20 @@ def main() -> int:
             "validation_failed",
             worker_id=str(config["candidate"]["worker_id"]),
             reason=str(error),
+            release_state=release["state"],
             worker_counts=plain_worker_counts(counts),
         )
+        outcome = failure_outcome(release)
         write_results(
             artifact_path,
             run_manifest,
             run_id,
-            "failed",
+            outcome,
             reason=str(error),
             isolation_evidence=isolation_evidence,
             worker_counts=plain_worker_counts(counts),
             background_worker_counts=background_counts,
+            release=release,
         )
         return 3
     except Exception as error:
@@ -992,17 +1060,20 @@ def main() -> int:
             worker_id=str(config["candidate"]["worker_id"]),
             error_type=type(error).__name__,
             reason=str(error),
+            release_state=release["state"],
         )
+        outcome = failure_outcome(release)
         write_results(
             artifact_path,
             run_manifest,
             run_id,
-            "failed",
+            outcome,
             reason=str(error),
             error_type=type(error).__name__,
             isolation_evidence=isolation_evidence,
             worker_counts=plain_worker_counts(counts),
             background_worker_counts=background_counts,
+            release=release,
         )
         return 3
 

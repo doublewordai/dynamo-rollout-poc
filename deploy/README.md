@@ -64,10 +64,10 @@ artifacts/<timestamp>-<routing-mode>-<run-id>/
 ```
 
 `validator.jsonl` receives structured events as the run proceeds. `result.json`
-contains the final outcome, events and worker counts. `manifest.json` contains
-the reproducibility metadata. Put sanitized frontend and worker logs in
-`external/`. Raw `config.yaml` is deliberately not copied because it may contain
-private addresses or credentials.
+contains the final outcome, release state, events and worker counts.
+`manifest.json` contains the reproducibility metadata. Put sanitized frontend
+and worker logs in `external/`. Raw `config.yaml` is deliberately not copied
+because it may contain private addresses or credentials.
 
 ## Tests
 
@@ -137,6 +137,21 @@ The process exit codes preserve that distinction:
 - `1`: candidate conclusively rejected and left held;
 - `2`: configuration or artifact setup failed; and
 - `3`: experiment failed without a trustworthy admission verdict.
+
+The `release.state` field makes exit `3` actionable:
+
+- `not_attempted`: no release request was sent;
+- `release_state_unknown`: a release request was sent, but no trustworthy
+  acknowledgement was received. Do not assume the candidate is held and do not
+  retry unless the upstream endpoint is known to be idempotent;
+- `released_observation_incomplete`: the worker acknowledged release, but one or
+  more frontends had not routed an unpinned request to it when validation ended;
+- `released_observed`: the worker acknowledged release and both frontends
+  observed it.
+
+Only `not_attempted` together with a conclusive rejection establishes that the
+candidate remained held. Treat the other non-success states as requiring
+operator investigation.
 
 The built-in probes provide sampled isolation evidence. For an authoritative
 count, the validator reads `dynamo_component_requests_total` for the generate

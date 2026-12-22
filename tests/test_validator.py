@@ -307,6 +307,8 @@ class CheckFailureTests(unittest.TestCase):
             wait.assert_not_called()
             result = json.loads((artifact_path / "result.json").read_text())
             self.assertEqual(result["outcome"], "rejected")
+            self.assertEqual(result["release"]["state"], "not_attempted")
+            self.assertFalse(result["release"]["attempted"])
             self.assertEqual(
                 result["failures"],
                 ["frontend-0/text: broken engine output"],
@@ -356,6 +358,7 @@ class CheckFailureTests(unittest.TestCase):
             release.assert_not_called()
             result = json.loads((artifact_path / "result.json").read_text())
             self.assertEqual(result["outcome"], "failed")
+            self.assertEqual(result["release"]["state"], "not_attempted")
             self.assertIn("missing worker ID", result["reason"])
 
 
@@ -434,6 +437,7 @@ class ReleaseTests(unittest.TestCase):
         validator.EVENTS.clear()
 
     def test_release_response_must_name_candidate(self):
+        release = validator.new_release_evidence(base_config())
         transport = httpx.MockTransport(
             lambda request: httpx.Response(
                 200,
@@ -442,9 +446,30 @@ class ReleaseTests(unittest.TestCase):
         )
         with httpx.Client(transport=transport) as client:
             with self.assertRaisesRegex(validator.ValidationFailure, "another worker"):
-                validator.release_candidate(client, base_config())
+                validator.release_candidate(client, base_config(), release)
+
+        self.assertTrue(release["attempted"])
+        self.assertEqual(release["state"], "release_state_unknown")
+        self.assertEqual(release["response_status"], 200)
+
+    def test_valid_release_is_incomplete_until_frontends_observe_it(self):
+        release = validator.new_release_evidence(base_config())
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                json={"worker_id": 42, "ready": True},
+            )
+        )
+        with httpx.Client(transport=transport) as client:
+            validator.release_candidate(client, base_config(), release)
+
+        self.assertEqual(release["state"], "released_observation_incomplete")
+        self.assertEqual(release["acknowledged_worker_id"], "42")
+        self.assertTrue(release["ready"])
 
     def test_both_frontends_use_same_release_clock(self):
+        release = validator.new_release_evidence(base_config())
+        release.update(attempted=True, state="released_observation_incomplete")
         responses = [
             {"status": 200, "worker": "1"},
             {"status": 200, "worker": "42"},
@@ -463,6 +488,7 @@ class ReleaseTests(unittest.TestCase):
                 mock.Mock(),
                 base_config(),
                 release_started=100.0,
+                release=release,
             )
 
         observations = [
@@ -479,6 +505,117 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(
             sorted(event["elapsed_ms"] for event in observations),
             [200.0, 400.0],
+        )
+        self.assertEqual(release["state"], "released_observed")
+        self.assertTrue(release["frontends"]["frontend-0"]["observed"])
+        self.assertTrue(release["frontends"]["frontend-1"]["observed"])
+
+    def test_timeout_preserves_released_but_incomplete_state(self):
+        config = base_config()
+        config["release"]["timeout_seconds"] = 0.05
+        release = validator.new_release_evidence(config)
+        release.update(attempted=True, state="released_observation_incomplete")
+        with (
+            mock.patch.object(
+                validator,
+                "send_request",
+                return_value={"status": 200, "worker": "1"},
+            ),
+            mock.patch.object(
+                validator.time,
+                "monotonic",
+                side_effect=[100.0, 100.1],
+            ),
+            mock.patch.object(validator.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(
+                validator.ValidationFailure,
+                "did not receive unpinned traffic",
+            ):
+                validator.wait_for_release(
+                    mock.Mock(), config, release_started=100.0, release=release
+                )
+
+        self.assertEqual(release["state"], "released_observation_incomplete")
+        self.assertEqual(
+            release["pending_frontends"], ["frontend-0", "frontend-1"]
+        )
+
+    def run_failed_release(self, release_side_effect, wait_side_effect=None):
+        config = base_config()
+        traffic = mock.Mock()
+        traffic.counts = validator.new_worker_counts(config)
+        with tempfile.TemporaryDirectory() as directory:
+            artifact_path = Path(directory)
+            with (
+                mock.patch("sys.argv", ["validator.py"]),
+                mock.patch.object(
+                    validator, "load_config", return_value=(config, "a" * 64)
+                ),
+                mock.patch.object(
+                    validator, "manifest", return_value={"model": "test-model"}
+                ),
+                mock.patch.object(
+                    validator,
+                    "create_artifact_bundle",
+                    return_value=artifact_path,
+                ),
+                mock.patch.object(validator.httpx, "Client"),
+                mock.patch.object(validator, "run_isolation"),
+                mock.patch.object(
+                    validator, "BackgroundTraffic", return_value=traffic
+                ),
+                mock.patch.object(validator, "run_checks", return_value=[]),
+                mock.patch.object(
+                    validator,
+                    "count_isolation",
+                    return_value={
+                        "method": "sampled_client_probes",
+                        "authoritative": False,
+                    },
+                ),
+                mock.patch.object(
+                    validator, "release_candidate", side_effect=release_side_effect
+                ),
+                mock.patch.object(
+                    validator, "wait_for_release", side_effect=wait_side_effect
+                ),
+            ):
+                exit_code = validator.main()
+            result = json.loads((artifact_path / "result.json").read_text())
+        return exit_code, result
+
+    def test_ambiguous_release_is_recorded_as_unknown(self):
+        def fail_release(client, config, release):
+            release.update(attempted=True, state="release_state_unknown")
+            request = httpx.Request("POST", "http://candidate/engine/ready")
+            raise httpx.ReadTimeout("acknowledgement lost", request=request)
+
+        exit_code, result = self.run_failed_release(fail_release)
+
+        self.assertEqual(exit_code, 3)
+        self.assertEqual(result["outcome"], "release_state_unknown")
+        self.assertTrue(result["release"]["attempted"])
+
+    def test_acknowledged_release_observation_failure_is_not_held(self):
+        def acknowledge(client, config, release):
+            release.update(
+                attempted=True,
+                state="released_observation_incomplete",
+                acknowledged_worker_id="42",
+                ready=True,
+            )
+            return 100.0
+
+        exit_code, result = self.run_failed_release(
+            acknowledge,
+            validator.ValidationFailure("frontend-1 did not observe candidate"),
+        )
+
+        self.assertEqual(exit_code, 3)
+        self.assertEqual(result["outcome"], "released_observation_incomplete")
+        self.assertEqual(
+            result["release"]["state"], "released_observation_incomplete"
         )
 
 

@@ -10,6 +10,15 @@ from leak_check import main as leak_check  # noqa: E402
 OUTCOME = {0: "released", 1: "held (rejected)", 2: "config error", 3: "no verdict"}
 
 
+def outcome(summary: dict) -> str:
+    recorded = summary.get("validator_outcome")
+    if recorded:
+        return recorded.replace("_", " ")
+    return OUTCOME.get(
+        summary.get("validator_exit"), summary.get("harness_error", "n/a")
+    )
+
+
 def fault(s: dict) -> str:
     if s.get("candidate_weights"):
         return "wrong weights"
@@ -30,7 +39,7 @@ def main(results: Path) -> None:
         lk = leak_check(d)
         counted = lk["server_validator_count"] or {}
         print(f"| {d.name} | {s['mode']} | {fault(s)} "
-              f"| {OUTCOME.get(s.get('validator_exit'), s.get('harness_error', 'n/a'))} "
+              f"| {outcome(s)} "
               f"| {lk['server_candidate_requests_while_held']} "
               f"| {counted.get('unpinned_requests', 'n/a')} "
               f"| {lk['probe_candidate_hits_before_release']}/{lk['probe_before_release']} "

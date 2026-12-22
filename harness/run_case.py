@@ -301,6 +301,13 @@ def main() -> int:
         summary["validator_seconds"] = round(time.time() - t0, 1)
         if (REPO / art).exists():
             shutil.move(str(REPO / art), str(out / "validator-artifacts"))
+            result_files = list((out / "validator-artifacts").glob("*/result.json"))
+            if len(result_files) == 1:
+                validator_result = json.loads(result_files[0].read_text())
+                summary["validator_outcome"] = validator_result.get("outcome")
+                summary["release_state"] = validator_result.get("release", {}).get(
+                    "state"
+                )
         summary["candidate_health_after"] = httpx.get(f"{admin}/health", timeout=5).json()
         log(f"validator exit {v.returncode}")
 

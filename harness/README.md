@@ -56,7 +56,8 @@ No container image runs here, so the run metadata records
 
 Each case writes `results/<case>/`:
 
-- `summary.json`: worker IDs, validator exit code, health before and after;
+- `summary.json`: worker IDs, validator outcome and release state, exit code,
+  and health before and after;
 - `*.log`: every process's log;
 - `metrics-<phase>-<process>.txt`: `/metrics` from both frontends and both
   workers before the candidate starts, while it is held, and at the end;
