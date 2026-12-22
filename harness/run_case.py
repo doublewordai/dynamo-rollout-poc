@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""Run one rollout-validation case on one machine.
+
+Starts its own etcd and NATS, two frontends, one ready incumbent worker and one
+candidate worker started with DYN_START_UNREADY=true. A probe thread sends
+steady unpinned traffic through both frontends for the whole run, independent
+of the validator. Once the candidate is held and discovered, the harness runs
+validator.py against it and records the verdict.
+
+Evidence goes to <out>/<case>/: process logs, frontend and worker /metrics
+snapshots, the probe log, the validator's events and artifacts, and
+summary.json. Use leak_check.py and summarise.py to read it.
+
+Environment:
+  DYNAMO_PYTHON  python of a venv with ai-dynamo and vLLM installed (required)
+  DYNAMO_TREE    Dynamo checkout that venv was built from, for the commit SHA
+  ETCD_BIN, NATS_BIN  etcd and nats-server binaries (default: on PATH)
+  VALIDATOR_PYTHON    python with requirements.txt installed (default: this one)
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import Counter
+from pathlib import Path
+
+import httpx
+
+REPO = Path(__file__).resolve().parent.parent
+ETCD_PORT, ETCD_PEER, NATS_PORT = 23790, 23800, 42220
+FRONTENDS = [("frontend-0", 8100), ("frontend-1", 8101)]
+INCUMBENT_SYS, CANDIDATE_SYS = 9101, 9102
+GOOD_PARSER = "hermes"
+
+procs: list[tuple[str, subprocess.Popen]] = []
+
+
+def log(msg: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def start(name: str, argv: list[str], env: dict, out: Path) -> subprocess.Popen:
+    fh = open(out / f"{name}.log", "w")
+    p = subprocess.Popen(argv, env=env, stdout=fh, stderr=subprocess.STDOUT,
+                         start_new_session=True)
+    procs.append((name, p))
+    log(f"started {name} pid={p.pid}")
+    return p
+
+
+def stop_all() -> None:
+    for _, p in reversed(procs):
+        if p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    deadline = time.time() + 30
+    for _, p in procs:
+        try:
+            p.wait(timeout=max(1, deadline - time.time()))
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+    procs.clear()
+
+
+def wait_until(fn, timeout: float, what: str, interval: float = 2.0):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            value = fn()
+            if value:
+                return value
+        except Exception as e:  # noqa: BLE001
+            last = e
+        for name, p in procs:
+            if p.poll() is not None:
+                raise RuntimeError(f"{name} exited ({p.returncode}) while waiting for {what}")
+        time.sleep(interval)
+    raise TimeoutError(f"timed out waiting for {what}: {last}")
+
+
+def worker_argv(py: str, model: str, parser: str, weights: str | None = None,
+                hf_overrides: str | None = None) -> list[str]:
+    extra = ["--served-model-name", model] if weights else []
+    if hf_overrides:
+        extra += ["--hf-overrides", hf_overrides]
+    return [py, "-m", "dynamo.vllm", "--model", weights or model, *extra,
+            "--gpu-memory-utilization", "0.33", "--max-model-len", "4096",
+            "--enforce-eager",
+            "--dyn-tool-call-parser", parser,
+            "--dyn-reasoning-parser", "qwen3",
+            "--structured-outputs-config.reasoning_parser", "qwen3"]
+
+
+def chat(client: httpx.Client, port: int, model: str) -> httpx.Response:
+    body = {"model": model, "max_tokens": 8,
+            "messages": [{"role": "user", "content": f"Say hi {time.time()}"}],
+            "chat_template_kwargs": {"enable_thinking": False},
+            "nvext": {"extra_fields": ["worker_id"]}}
+    return client.post(f"http://127.0.0.1:{port}/v1/chat/completions", json=body)
+
+
+def served_by(resp: httpx.Response) -> str | None:
+    try:
+        return str(resp.json()["nvext"]["worker_id"]["decode_worker_id"])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def snapshot_metrics(out: Path, label: str) -> None:
+    targets = FRONTENDS + [("incumbent", INCUMBENT_SYS), ("candidate", CANDIDATE_SYS)]
+    for name, port in targets:
+        try:
+            text = httpx.get(f"http://127.0.0.1:{port}/metrics", timeout=5).text
+        except Exception as e:  # noqa: BLE001
+            text = f"unavailable: {e}\n"
+        (out / f"metrics-{label}-{name}.txt").write_text(text)
+
+
+class Probe:
+    """Unpinned traffic through both frontends, recording the serving worker."""
+
+    def __init__(self, model: str, out: Path):
+        self.model, self.fh = model, open(out / "probe.jsonl", "a")
+        self.counts = {n: Counter() for n, _ in FRONTENDS}
+        self.errors: list[str] = []
+        self.stop_evt = threading.Event()
+        self.t = threading.Thread(target=self.run, daemon=True)
+
+    def run(self) -> None:
+        with httpx.Client(timeout=60) as c:
+            while not self.stop_evt.is_set():
+                for name, port in FRONTENDS:
+                    try:
+                        r = chat(c, port, self.model)
+                        w = served_by(r) if r.status_code == 200 else None
+                        if r.status_code != 200:
+                            self.errors.append(f"{name}: {r.status_code} {r.text[:200]}")
+                        self.counts[name][w or f"status-{r.status_code}"] += 1
+                        self.fh.write(json.dumps({"t": time.time(), "frontend": name,
+                                                  "status": r.status_code, "worker": w}) + "\n")
+                    except Exception as e:  # noqa: BLE001
+                        self.errors.append(f"{name}: {e!r}")
+                self.fh.flush()
+                self.stop_evt.wait(0.2)
+
+    def start(self):
+        self.t.start()
+        return self
+
+    def stop(self) -> dict:
+        self.stop_evt.set()
+        self.t.join()
+        return {n: dict(c) for n, c in self.counts.items()}
+
+
+def git_head(path: str | None) -> str:
+    if not path:
+        return ""
+    return subprocess.run(["git", "-C", path, "rev-parse", "HEAD"],
+                          capture_output=True, text=True).stdout.strip()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--mode", choices=["kv", "round-robin"], required=True)
+    ap.add_argument("--case", required=True, help="name of the output directory")
+    ap.add_argument("--model", default="Qwen/Qwen3-0.6B")
+    ap.add_argument("--candidate-parser", default=GOOD_PARSER,
+                    help="tool-call parser for the candidate (the incumbent uses hermes)")
+    ap.add_argument("--candidate-weights", default=None,
+                    help="serve these weights under --model's name (wrong-weights fault)")
+    ap.add_argument("--candidate-hf-overrides", default=None,
+                    help="engine-only config override for the candidate, e.g. "
+                         "'{\"rms_norm_eps\": 1.0}' (engine fault, same model card)")
+    ap.add_argument("--config", default=str(REPO / "config.example.yaml"),
+                    help="validator config template")
+    ap.add_argument("--hardware", default="unspecified",
+                    help="free-text label recorded in the run metadata; keep it generic")
+    ap.add_argument("--out", default=str(REPO / "results"))
+    args = ap.parse_args()
+
+    py = os.environ["DYNAMO_PYTHON"]
+    validator_py = os.environ.get("VALIDATOR_PYTHON", sys.executable)
+    commit = git_head(os.environ.get("DYNAMO_TREE"))
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        sys.exit("DYNAMO_TREE must point at the Dynamo checkout DYNAMO_PYTHON was built from")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.case):
+        sys.exit("--case must be a single name of letters, digits, '.', '_' or '-'")
+    root = Path(args.out).resolve()
+    out = root / args.case
+    if out.parent != root:
+        sys.exit(f"--case must name a directory directly under {root}")
+    if out.exists():
+        sys.exit(f"{out} already exists; pick another --case or remove it yourself")
+    out.mkdir(parents=True)
+    summary: dict = {"case": args.case, "mode": args.mode, "model": args.model,
+                     "candidate_parser": args.candidate_parser,
+                     # Name only: a full local path is host detail.
+                     "candidate_weights": args.candidate_weights and Path(args.candidate_weights).name,
+                     "candidate_hf_overrides": args.candidate_hf_overrides,
+                     "dynamo_commit": commit,
+                     "poc_commit": git_head(str(REPO)),
+                     "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+
+    base_env = {**os.environ,
+                "ETCD_ENDPOINTS": f"http://127.0.0.1:{ETCD_PORT}",
+                "NATS_SERVER": f"nats://127.0.0.1:{NATS_PORT}",
+                "DYN_DISCOVERY_BACKEND": "etcd",
+                "DYN_LOG": "info"}
+    base_env.pop("VIRTUAL_ENV", None)
+    probe = None
+    try:
+        start("etcd", [os.environ.get("ETCD_BIN", "etcd"), "--data-dir", str(out / "etcd-data"),
+                       "--listen-client-urls", f"http://127.0.0.1:{ETCD_PORT}",
+                       "--advertise-client-urls", f"http://127.0.0.1:{ETCD_PORT}",
+                       "--listen-peer-urls", f"http://127.0.0.1:{ETCD_PEER}",
+                       "--initial-advertise-peer-urls", f"http://127.0.0.1:{ETCD_PEER}",
+                       "--initial-cluster", f"default=http://127.0.0.1:{ETCD_PEER}"], base_env, out)
+        start("nats", [os.environ.get("NATS_BIN", "nats-server"), "-js", "-p", str(NATS_PORT),
+                       "-sd", str(out / "nats-data")], base_env, out)
+        time.sleep(2)
+        for name, port in FRONTENDS:
+            start(name, [py, "-m", "dynamo.frontend", "--http-port", str(port),
+                         "--router-mode", args.mode], base_env, out)
+        start("incumbent", worker_argv(py, args.model, GOOD_PARSER),
+              {**base_env, "DYN_SYSTEM_PORT": str(INCUMBENT_SYS)}, out)
+
+        def incumbent_served():
+            with httpx.Client(timeout=30) as c:
+                return all(chat(c, port, args.model).status_code == 200 for _, port in FRONTENDS)
+        wait_until(incumbent_served, 900, "incumbent serving through both frontends", 5)
+        with httpx.Client(timeout=30) as c:
+            summary["incumbent_worker_id"] = served_by(chat(c, FRONTENDS[0][1], args.model))
+        log(f"incumbent {summary['incumbent_worker_id']} serving")
+
+        probe = Probe(args.model, out).start()
+        snapshot_metrics(out, "before-candidate")
+        start("candidate", worker_argv(py, args.model, args.candidate_parser,
+                                       args.candidate_weights, args.candidate_hf_overrides),
+              {**base_env, "DYN_SYSTEM_PORT": str(CANDIDATE_SYS), "DYN_START_UNREADY": "true"}, out)
+        admin = f"http://127.0.0.1:{CANDIDATE_SYS}"
+
+        def held():
+            r = httpx.get(f"{admin}/health", timeout=5)
+            return r.status_code == 503 and r.json().get("reason") == "start_unready"
+
+        def engine_up():
+            # A wrong worker_id returns 409 naming this worker once its endpoint is registered.
+            r = httpx.post(f"{admin}/engine/ready", json={"worker_id": "0"}, timeout=5)
+            return r.status_code == 409 and r.json().get("worker_id")
+
+        def discovered():
+            ids = set()
+            for _, port in FRONTENDS:
+                h = httpx.get(f"http://127.0.0.1:{port}/health?instances=true", timeout=5).json()
+                unready = [i for i in h.get("instances", [])
+                           if i.get("endpoint") == "generate" and i.get("ready", True) is False]
+                if not unready:
+                    return None
+                ids.update(str(i["instance_id"]) for i in unready)
+            return ids
+
+        wait_until(held, 900, "candidate /health start_unready", 3)
+        cand_id = str(wait_until(engine_up, 900, "candidate endpoint registered", 3))
+        summary["candidate_worker_id"] = cand_id
+        summary["held_health"] = httpx.get(f"{admin}/health", timeout=5).json()
+        summary["discovered_unready"] = sorted(wait_until(discovered, 120,
+                                                          "frontends list candidate unready"))
+        log(f"candidate {cand_id} held and discovered unready")
+        time.sleep(10)  # let the probe hit a discovered, held worker
+        snapshot_metrics(out, "held")
+
+        cfg = out / "config.yaml"
+        # artifacts_dir must be relative to the repo; move the bundle afterwards.
+        art = f"artifacts-{args.case}"
+        cfg.write_text(Path(args.config).read_text().replace(
+            "artifacts_dir: artifacts", f"artifacts_dir: {art}"))
+        env = {**base_env,
+               "FRONTEND_0_URL": f"http://127.0.0.1:{FRONTENDS[0][1]}",
+               "FRONTEND_1_URL": f"http://127.0.0.1:{FRONTENDS[1][1]}",
+               "CANDIDATE_WORKER_ID": cand_id, "CANDIDATE_ADMIN_URL": admin,
+               "MODEL": args.model, "DYNAMO_COMMIT": summary["dynamo_commit"],
+               # No image runs here: the workers come from a source build.
+               "DYNAMO_IMAGE": f"source-build:{commit}", "ENGINE": "vllm",
+               "HARDWARE": args.hardware, "ROUTING_MODE": args.mode}
+        t0 = time.time()
+        v = subprocess.run([validator_py, str(REPO / "validator.py"), "--config", str(cfg)],
+                           cwd=REPO, env=env, capture_output=True, text=True)
+        (out / "validator.stdout.jsonl").write_text(v.stdout)
+        (out / "validator.stderr.txt").write_text(v.stderr)
+        summary["validator_exit"] = v.returncode
+        summary["validator_seconds"] = round(time.time() - t0, 1)
+        if (REPO / art).exists():
+            shutil.move(str(REPO / art), str(out / "validator-artifacts"))
+        summary["candidate_health_after"] = httpx.get(f"{admin}/health", timeout=5).json()
+        log(f"validator exit {v.returncode}")
+
+        time.sleep(15)  # post-verdict traffic window
+        snapshot_metrics(out, "end")
+        summary["probe_counts"] = probe.stop()
+        summary["probe_errors"] = probe.errors[:20]
+        summary["probe_error_count"] = len(probe.errors)
+        summary["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        return 0
+    except Exception as e:  # noqa: BLE001
+        summary["harness_error"] = repr(e)
+        log(f"harness error: {e!r}")
+        return 3
+    finally:
+        if probe is not None and "probe_counts" not in summary:
+            summary["probe_counts"] = probe.stop()
+        stop_all()
+        for d in ("etcd-data", "nats-data"):
+            shutil.rmtree(out / d, ignore_errors=True)
+        (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        log(f"summary written to {out / 'summary.json'}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
