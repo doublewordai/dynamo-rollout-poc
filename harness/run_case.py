@@ -35,6 +35,11 @@ from pathlib import Path
 
 import httpx
 
+try:
+    from .sanitize import canonical_command
+except ImportError:
+    from sanitize import canonical_command
+
 REPO = Path(__file__).resolve().parent.parent
 ETCD_PORT, ETCD_PEER, NATS_PORT = 23790, 23800, 42220
 FRONTENDS = [("frontend-0", 8100), ("frontend-1", 8101)]
@@ -256,30 +261,15 @@ def file_sha256(path: Path) -> str:
 
 
 def sanitized_command(args: argparse.Namespace) -> list[str]:
-    command = [
-        "python3",
-        "harness/run_case.py",
-        "--mode",
-        args.mode,
-        "--case",
-        args.case,
-        "--model",
-        args.model,
-        "--candidate-parser",
-        args.candidate_parser,
-        "--hardware",
-        args.hardware,
-    ]
-    if args.candidate_weights:
-        command.extend(
-            [
-                "--candidate-weights",
-                f"<weights>/{Path(args.candidate_weights).name}",
-            ]
-        )
-    if args.candidate_hf_overrides:
-        command.extend(["--candidate-hf-overrides", args.candidate_hf_overrides])
-    return command
+    return canonical_command(
+        mode=args.mode,
+        case=args.case,
+        model=args.model,
+        candidate_parser=args.candidate_parser,
+        hardware=args.hardware,
+        candidate_weights=args.candidate_weights,
+        candidate_hf_overrides=args.candidate_hf_overrides,
+    )
 
 
 def main() -> int:

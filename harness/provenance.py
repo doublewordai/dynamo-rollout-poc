@@ -17,6 +17,12 @@ def distribution_record(name: str) -> dict:
     except importlib.metadata.PackageNotFoundError:
         return {"installed": False}
 
+    try:
+        direct_url = json.loads(distribution.read_text("direct_url.json") or "{}")
+    except (json.JSONDecodeError, OSError):
+        direct_url = {}
+    editable = direct_url.get("dir_info", {}).get("editable") is True
+
     digest = hashlib.sha256()
     file_count = 0
     for item in sorted(distribution.files or [], key=str):
@@ -29,13 +35,14 @@ def distribution_record(name: str) -> dict:
             continue
         digest.update(str(item).encode())
         digest.update(b"\0")
-        digest.update(content)
+        digest.update(hashlib.sha256(content).digest())
         file_count += 1
 
     return {
         "installed": True,
         "version": distribution.version,
-        "content_sha256": digest.hexdigest(),
+        "editable": editable,
+        "distribution_files_sha256": digest.hexdigest(),
         "hashed_files": file_count,
     }
 

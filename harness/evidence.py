@@ -5,7 +5,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import sys
 from pathlib import Path
 
@@ -24,10 +23,13 @@ cache_root.mkdir(parents=True, exist_ok=True)
 sys.pycache_prefix = str(cache_root)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from leak_check import main as leak_check  # noqa: E402
-
-PRIVATE_TEXT = re.compile(
-    r"/Users/|/home/|/private/|[A-Za-z]:\\|(?:\d{1,3}\.){3}\d{1,3}"
+from sanitize import (  # noqa: E402
+    assert_document_sanitized,
+    assert_no_host_detail,
+    canonical_command,
+    canonical_model,
 )
+
 OMITTED = (
     ".log",
     "metrics-",
@@ -48,6 +50,11 @@ EVENT_FIELDS = {
         "unpinned_requests",
     ),
     "release_attempted": ("worker_id",),
+    "release_refused": (
+        "requested_worker_id",
+        "actual_worker_id",
+        "response_status",
+    ),
     "candidate_released": ("worker_id", "request_elapsed_ms"),
     "release_observed": ("frontend", "worker_id", "attempts", "elapsed_ms"),
     "validation_accepted": ("worker_id",),
@@ -63,7 +70,9 @@ def sha256_file(path: Path) -> str:
 def validator_result(run: Path) -> dict:
     results = list((run / "validator-artifacts").glob("*/result.json"))
     if len(results) != 1:
-        return {}
+        raise ValueError(
+            f"expected exactly one validator result under {run}, found {len(results)}"
+        )
     return json.loads(results[0].read_text())
 
 
@@ -78,10 +87,27 @@ def omitted_hashes(run: Path) -> dict[str, str]:
             or path.name in OMITTED[2:]
         )
     ]
-    return {
-        path.relative_to(run).as_posix(): sha256_file(path)
-        for path in sorted(files)
-    }
+    hashes = {}
+    for index, path in enumerate(sorted(files), start=1):
+        name = path.name
+        if not (
+            name in OMITTED[2:]
+            or name.startswith("metrics-")
+            or name in {
+                "etcd.log",
+                "nats.log",
+                "frontend-0.log",
+                "frontend-1.log",
+                "incumbent.log",
+                "candidate.log",
+            }
+        ):
+            name = f"omitted-{index:03d}"
+        while name in hashes:
+            name = f"omitted-{index:03d}"
+            index += 1
+        hashes[name] = sha256_file(path)
+    return hashes
 
 
 def selected_events(result: dict) -> list[dict]:
@@ -90,21 +116,16 @@ def selected_events(result: dict) -> list[dict]:
         name = event.get("event")
         if name not in EVENT_FIELDS:
             continue
-        selected.append(
-            {
-                "event": name,
-                "timestamp": event.get("timestamp"),
-                **{key: event.get(key) for key in EVENT_FIELDS[name]},
-            }
-        )
+        record = {
+            "event": name,
+            "timestamp": event.get("timestamp"),
+            **{key: event.get(key) for key in EVENT_FIELDS[name]},
+        }
+        for key, value in record.items():
+            if isinstance(value, str):
+                assert_no_host_detail(value, f"event.{name}.{key}")
+        selected.append(record)
     return selected
-
-
-def assert_sanitized(value: object) -> None:
-    encoded = json.dumps(value, sort_keys=True)
-    match = PRIVATE_TEXT.search(encoded)
-    if match:
-        raise ValueError(f"evidence contains disallowed host detail: {match.group(0)}")
 
 
 def case_evidence(run: Path) -> dict:
@@ -116,9 +137,19 @@ def case_evidence(run: Path) -> dict:
     evidence = {
         "case": summary["case"],
         "mode": summary.get("mode"),
-        "model": summary.get("model"),
-        "hardware": summary.get("hardware", "unspecified"),
-        "command": summary.get("command", []),
+        "model": canonical_model(summary.get("model")),
+        "hardware": assert_no_host_detail(
+            summary.get("hardware", "unspecified"), "hardware"
+        ),
+        "command": canonical_command(
+            mode=summary.get("mode"),
+            case=summary.get("case"),
+            model=summary.get("model"),
+            candidate_parser=summary.get("candidate_parser", "hermes"),
+            hardware=summary.get("hardware", "unspecified"),
+            candidate_weights=summary.get("candidate_weights"),
+            candidate_hf_overrides=summary.get("candidate_hf_overrides"),
+        ),
         "outcome": result.get("outcome", summary.get("validator_outcome")),
         "release_state": result.get("release", {}).get("state"),
         "candidate_requests": counted.get("candidate_generate_requests"),
@@ -126,15 +157,21 @@ def case_evidence(run: Path) -> dict:
         "unexplained": counted.get("unpinned_requests"),
         "client_errors": leak.get("probe_errors"),
         "validator_seconds": summary.get("validator_seconds"),
-        "revisions": {
-            "dynamo": summary.get("dynamo_commit"),
-            "validator": manifest.get("validator_commit", summary.get("poc_commit")),
+        "source_identity": {
+            "dynamo": {
+                "commit": summary.get("dynamo_commit"),
+                "clean": summary.get("provenance", {}).get("dynamo_source_clean"),
+            },
+            "validator": {
+                "commit": manifest.get("validator_commit", summary.get("poc_commit")),
+                "clean": summary.get("provenance", {}).get("poc_source_clean"),
+            },
         },
         "provenance": summary.get("provenance", {}),
         "events": selected_events(result),
         "omitted_file_sha256": omitted_hashes(run),
     }
-    assert_sanitized(evidence)
+    assert_document_sanitized(evidence)
     return evidence
 
 
@@ -144,7 +181,7 @@ def build(results: Path) -> dict:
         for run in sorted(results.iterdir())
         if (run / "summary.json").is_file()
     ]
-    return {"schema_version": 1, "cases": cases}
+    return {"schema_version": 2, "cases": cases}
 
 
 def main() -> None:

@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from harness import evidence, provenance, run_case
 
@@ -17,6 +18,9 @@ class EvidenceTests(unittest.TestCase):
             "mode": "kv",
             "model": "example/model",
             "hardware": hardware,
+            "candidate_parser": "hermes",
+            "candidate_weights": None,
+            "candidate_hf_overrides": None,
             "candidate_worker_id": "42",
             "validator_exit": 0,
             "validator_seconds": 12.5,
@@ -77,6 +81,11 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(case["candidate_requests"], 10)
         self.assertEqual(case["pinned_accounted"], 10)
         self.assertEqual(case["unexplained"], 0)
+        self.assertEqual(case["model"], "example/model")
+        self.assertEqual(
+            case["source_identity"]["dynamo"],
+            {"commit": "a" * 40, "clean": True},
+        )
         self.assertIn("frontend-0.log", case["omitted_file_sha256"])
         self.assertEqual(case["events"][0]["event"], "isolation_counted")
         self.assertNotIn("private_field", encoded)
@@ -142,6 +151,73 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "host detail"):
                 evidence.case_evidence(run)
 
+    def test_missing_validator_result_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = self.write_run(root)
+            result = next((run / "validator-artifacts").glob("*/result.json"))
+            result.unlink()
+
+            with self.assertRaisesRegex(ValueError, "exactly one validator result"):
+                evidence.case_evidence(run)
+
+    def test_multiple_validator_results_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = self.write_run(root)
+            extra = run / "validator-artifacts" / "extra"
+            extra.mkdir()
+            (extra / "result.json").write_text("{}")
+
+            with self.assertRaisesRegex(ValueError, "found 2"):
+                evidence.case_evidence(run)
+
+    def test_rejects_ipv6_and_hostname_metadata(self):
+        for hardware in (
+            "2001:db8::7",
+            "[2001:db8::7]:8000",
+            "gpu-worker-7.internal.example",
+        ):
+            with self.subTest(hardware=hardware), tempfile.TemporaryDirectory() as directory:
+                run = self.write_run(Path(directory), hardware=hardware)
+                with self.assertRaisesRegex(ValueError, "host detail"):
+                    evidence.case_evidence(run)
+
+    def test_release_refusal_event_is_forward_compatible(self):
+        result = {
+            "events": [
+                {
+                    "event": "release_refused",
+                    "requested_worker_id": "42",
+                    "actual_worker_id": "99",
+                    "response_status": 409,
+                }
+            ]
+        }
+
+        self.assertEqual(
+            evidence.selected_events(result)[0],
+            {
+                "event": "release_refused",
+                "timestamp": None,
+                "requested_worker_id": "42",
+                "actual_worker_id": "99",
+                "response_status": 409,
+            },
+        )
+
+    def test_private_omitted_filename_is_not_published(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = self.write_run(root)
+            (run / "gpu-worker-7.internal.example.log").write_text("private")
+
+            case = evidence.case_evidence(run)
+
+        encoded = json.dumps(case["omitted_file_sha256"])
+        self.assertNotIn("gpu-worker-7.internal.example", encoded)
+        self.assertIn("omitted-", encoded)
+
 
 class ProvenanceTests(unittest.TestCase):
     def test_missing_distribution_is_explicit(self):
@@ -165,6 +241,84 @@ class ProvenanceTests(unittest.TestCase):
 
         self.assertIn("<weights>/model-weights", command)
         self.assertNotIn("/" + "private/example", json.dumps(command))
+
+    def test_absolute_models_are_normalized_in_command(self):
+        models = (
+            "/mnt/models/Qwen3",
+            "/root/models/Qwen3",
+            "/tmp/models/Qwen3",
+            r"C:\\models\\Qwen3",
+            r"\\server\\models\\Qwen3",
+            "https://models.internal.example/private/Qwen3",
+            "models.internal.example",
+        )
+        for model in models:
+            with self.subTest(model=model):
+                args = argparse.Namespace(
+                    mode="kv",
+                    case="kv-good-1",
+                    model=model,
+                    candidate_parser="hermes",
+                    hardware="generic-gpu",
+                    candidate_weights=None,
+                    candidate_hf_overrides=None,
+                )
+
+                command = run_case.sanitized_command(args)
+
+                expected = (
+                    "<model>/redacted"
+                    if model == "models.internal.example"
+                    else "<model>/Qwen3"
+                )
+                self.assertIn(expected, command)
+                self.assertNotIn(model, command)
+
+    def test_hf_overrides_are_hashed_not_copied(self):
+        private_override = '{"path":"/mnt/private/config"}'
+        args = argparse.Namespace(
+            mode="kv",
+            case="kv-good-1",
+            model="example/model",
+            candidate_parser="hermes",
+            hardware="generic-gpu",
+            candidate_weights=None,
+            candidate_hf_overrides=private_override,
+        )
+
+        command = run_case.sanitized_command(args)
+
+        self.assertIn("--candidate-hf-overrides-sha256", command)
+        self.assertNotIn(private_override, json.dumps(command))
+
+    def test_editable_distribution_is_explicit_and_hash_is_not_source_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "package.py"
+            package.write_text("value = 1\n")
+
+            class Distribution:
+                version = "1.2.3"
+                files = [Path("package.py")]
+
+                def locate_file(self, item):
+                    return root / item
+
+                def read_text(self, name):
+                    if name == "direct_url.json":
+                        return json.dumps({"dir_info": {"editable": True}})
+                    return None
+
+            with mock.patch.object(
+                provenance.importlib.metadata,
+                "distribution",
+                return_value=Distribution(),
+            ):
+                record = provenance.distribution_record("ai-dynamo")
+
+        self.assertTrue(record["editable"])
+        self.assertIn("distribution_files_sha256", record)
+        self.assertNotIn("content_sha256", record)
 
 
 if __name__ == "__main__":

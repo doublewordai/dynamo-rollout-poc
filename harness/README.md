@@ -48,8 +48,10 @@ python3 harness/summarise.py  # writes .rollout/runs/aggregate.md
 
 `run_case.py` needs only `httpx` and runs with any Python that has it. It
 refuses to reuse an existing case directory. Each summary records source
-revisions, clean/dirty booleans, Python and package versions, content hashes for
-the installed Dynamo and vLLM distributions, and the `requirements.txt` hash.
+revisions, clean/dirty booleans, Python and package versions, editable-install
+flags, distribution-file hashes for installed packages, and the
+`requirements.txt` hash. For editable installs, the pinned source commit plus
+the clean-tree flag identifies the source; the distribution hash does not.
 It does not record interpreter paths, checkout paths, environment variables,
 hostnames or operating-system inventory.
 
@@ -84,10 +86,12 @@ do not commit them. Build a path-free aggregate document instead:
 python3 harness/evidence.py  # writes .rollout/runs/evidence.json
 ```
 
-The document contains the run command with local paths replaced, source and
-runtime provenance, candidate/pinned/unexplained request counts, outcomes, and
-SHA-256 hashes for omitted raw files. The generator rejects common absolute
-paths and IP addresses in the output. Review the generated document before
+The document reconstructs its command from canonical fields, replaces local
+model and weight paths, hashes free-form engine overrides, and records source
+and runtime provenance, candidate/pinned/unexplained request counts, outcomes,
+and SHA-256 hashes for omitted raw files. Generation fails on missing or
+duplicate validator results and on absolute paths, IP addresses, URLs, or
+hostnames in publishable metadata. Review the generated document before
 committing it.
 
 ## Limits
