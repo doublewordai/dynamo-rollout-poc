@@ -47,8 +47,9 @@ class EvidenceTests(unittest.TestCase):
                         },
                     },
                     "source_binding": {
-                        "status": "verified",
-                        "method": "build_attestation",
+                        "status": "matched",
+                        "method": "build_manifest",
+                        "trust": "unsigned_build_manifest",
                     },
                 },
                 "validator_runtime": {
@@ -111,7 +112,7 @@ class EvidenceTests(unittest.TestCase):
             case["declared_source"]["dynamo_checkout"],
             {"commit": "a" * 40, "clean": True},
         )
-        self.assertEqual(case["source_runtime_binding"]["status"], "verified")
+        self.assertEqual(case["source_runtime_binding"]["status"], "matched")
         self.assertIn("ai-dynamo-runtime", case["executed_runtime"]["dynamo"]["packages"])
         self.assertIn("frontend-0.log", case["omitted_file_sha256"])
         self.assertEqual(case["events"][0]["event"], "isolation_counted")
@@ -247,18 +248,18 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotIn("/mnt/models", json.dumps(case))
         self.assertNotIn("/private/weights", json.dumps(case))
 
-    def test_unverified_runtime_binding_fails_closed(self):
+    def test_unbound_runtime_binding_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             run = self.write_run(Path(directory))
             summary_path = run / "summary.json"
             summary = json.loads(summary_path.read_text())
             summary["provenance"]["dynamo_runtime"]["source_binding"] = {
-                "status": "unverified",
+                "status": "unbound",
                 "method": "none",
             }
             summary_path.write_text(json.dumps(summary))
 
-            with self.assertRaisesRegex(ValueError, "binding must be verified"):
+            with self.assertRaisesRegex(ValueError, "binding must match"):
                 evidence.case_evidence(run)
 
     def test_document_sanitizer_allows_only_exact_canonical_local_tokens(self):
@@ -401,7 +402,7 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(binding["status"], "mismatch")
         self.assertEqual(binding["missing"], ["ai-dynamo-runtime"])
 
-    def test_build_attestation_binds_commit_and_distribution_hashes(self):
+    def test_build_manifest_matches_commit_and_distribution_hashes(self):
         packages = {
             "ai-dynamo": {
                 "installed": True,
@@ -415,11 +416,12 @@ class ProvenanceTests(unittest.TestCase):
             },
         }
         with tempfile.TemporaryDirectory() as directory:
-            attestation = Path(directory) / "attestation.json"
-            attestation.write_text(
+            build_manifest = Path(directory) / "build-manifest.json"
+            build_manifest.write_text(
                 json.dumps(
                     {
                         "schema_version": 1,
+                        "manifest_kind": "unsigned_build_manifest",
                         "source_commit": "c" * 40,
                         "distribution_files_sha256": {
                             "ai-dynamo": "a" * 64,
@@ -429,13 +431,27 @@ class ProvenanceTests(unittest.TestCase):
                 )
             )
 
-            binding = provenance.source_binding(packages, "c" * 40, attestation)
+            binding = provenance.source_binding(packages, "c" * 40, build_manifest)
             wrong_commit = provenance.source_binding(
-                packages, "d" * 40, attestation
+                packages, "d" * 40, build_manifest
+            )
+            value = json.loads(build_manifest.read_text())
+            value["distribution_files_sha256"]["ai-dynamo-runtime"] = "e" * 64
+            build_manifest.write_text(json.dumps(value))
+            wrong_hash = provenance.source_binding(
+                packages, "c" * 40, build_manifest
             )
 
-        self.assertEqual(binding, {"status": "verified", "method": "build_attestation"})
+        self.assertEqual(
+            binding,
+            {
+                "status": "matched",
+                "method": "build_manifest",
+                "trust": "unsigned_build_manifest",
+            },
+        )
         self.assertEqual(wrong_commit["status"], "mismatch")
+        self.assertEqual(wrong_hash["status"], "mismatch")
 
 
 if __name__ == "__main__":

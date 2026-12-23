@@ -137,9 +137,9 @@ def case_evidence(run: Path) -> dict:
     provenance = summary.get("provenance", {})
     dynamo_runtime = dict(provenance.get("dynamo_runtime", {}))
     binding = dynamo_runtime.pop("source_binding", {})
-    if binding.get("status") != "verified":
+    if binding.get("status") != "matched":
         raise ValueError(
-            "Dynamo runtime/source binding must be verified before publishing evidence"
+            "Dynamo runtime/source binding must match before publishing evidence"
         )
     evidence = {
         "case": summary["case"],

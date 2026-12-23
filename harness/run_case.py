@@ -14,7 +14,7 @@ summary.json. Use leak_check.py and summarise.py to read it.
 Environment:
   DYNAMO_PYTHON  python of a venv with ai-dynamo and vLLM installed (required)
   DYNAMO_TREE    Dynamo checkout used to build that runtime (required)
-  DYNAMO_BUILD_ATTESTATION  immutable-image binding for non-editable wheels
+  DYNAMO_BUILD_MANIFEST  unsigned operator build manifest for non-editable wheels
   ETCD_BIN, NATS_BIN  etcd and nats-server binaries (default: on PATH)
   VALIDATOR_PYTHON    python with requirements.txt installed (default: this one)
   ROLLOUT_ROOT        repo-managed run state (default: <repo>/.rollout)
@@ -318,15 +318,15 @@ def runtime_provenance(
     python: str,
     source_tree: str | None = None,
     source_commit: str | None = None,
-    attestation: str | None = None,
+    build_manifest: str | None = None,
 ) -> dict:
     command = [python, str(REPO / "harness" / "provenance.py")]
     if source_tree:
         command.extend(["--expected-source", source_tree])
     if source_commit:
         command.extend(["--source-commit", source_commit])
-    if attestation:
-        command.extend(["--attestation", attestation])
+    if build_manifest:
+        command.extend(["--build-manifest", build_manifest])
     result = subprocess.run(
         command,
         capture_output=True,
@@ -340,13 +340,13 @@ def file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def require_verified_runtime(report: dict) -> None:
+def require_matched_runtime(report: dict) -> None:
     binding = report.get("source_binding", {})
-    if binding.get("status") != "verified":
+    if binding.get("status") != "matched":
         raise RuntimeError(
-            "Dynamo runtime/source binding is not verified "
+            "Dynamo runtime/source binding does not match "
             f"({binding.get('status', 'missing')}/{binding.get('method', 'unknown')}); "
-            "use an editable native build from DYNAMO_TREE or provide a build attestation"
+            "use an editable native build from DYNAMO_TREE or provide a build manifest"
         )
 
 
@@ -410,7 +410,7 @@ def main() -> int:
         py,
         source_tree=os.environ["DYNAMO_TREE"],
         source_commit=commit,
-        attestation=os.environ.get("DYNAMO_BUILD_ATTESTATION"),
+        build_manifest=os.environ.get("DYNAMO_BUILD_MANIFEST"),
     )
     summary: dict = {"case": args.case, "mode": args.mode, "model": args.model,
                      "candidate_parser": args.candidate_parser,
@@ -431,7 +431,7 @@ def main() -> int:
                      "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
 
     try:
-        require_verified_runtime(dynamo_runtime)
+        require_matched_runtime(dynamo_runtime)
     except RuntimeError as error:
         summary["harness_error"] = repr(error)
         if managed_tmp is not None:

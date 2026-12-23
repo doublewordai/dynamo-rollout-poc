@@ -5,8 +5,10 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -45,6 +47,93 @@ def stop_processes(processes: list[subprocess.Popen]) -> None:
             os.killpg(process.pid, signal.SIGKILL)
 
 
+def allocate_loopback_ports(count: int) -> list[int]:
+    reservations = []
+    try:
+        for _ in range(count):
+            reservation = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            reservation.bind(("127.0.0.1", 0))
+            reservations.append(reservation)
+        return [reservation.getsockname()[1] for reservation in reservations]
+    finally:
+        for reservation in reservations:
+            reservation.close()
+
+
+def require_processes_alive(processes: list[tuple[str, subprocess.Popen]]) -> None:
+    exited = [
+        f"{name} exited {process.returncode}"
+        for name, process in processes
+        if process.poll() is not None
+    ]
+    if exited:
+        raise RuntimeError("; ".join(exited))
+
+
+def process_socket_inodes(pid: int, proc_root: Path = Path("/proc")) -> set[str]:
+    fd_root = proc_root / str(pid) / "fd"
+    try:
+        links = [path.readlink().as_posix() for path in fd_root.iterdir()]
+    except OSError as error:
+        raise RuntimeError(f"cannot inspect sockets owned by pid {pid}: {error}") from error
+    return {
+        match.group(1)
+        for link in links
+        if (match := re.fullmatch(r"socket:\[(\d+)\]", link))
+    }
+
+
+def listening_socket_inodes(port: int, proc_root: Path = Path("/proc")) -> set[str]:
+    matches = set()
+    for name in ("tcp", "tcp6"):
+        path = proc_root / "net" / name
+        try:
+            lines = path.read_text().splitlines()[1:]
+        except OSError as error:
+            raise RuntimeError(f"cannot inspect listening TCP sockets: {error}") from error
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 10 or fields[3] != "0A":
+                continue
+            if int(fields[1].rsplit(":", 1)[1], 16) == port:
+                matches.add(fields[9])
+    return matches
+
+
+def require_listener_owned(
+    name: str,
+    process: subprocess.Popen,
+    ports: tuple[int, ...],
+    proc_root: Path = Path("/proc"),
+) -> None:
+    if not sys.platform.startswith("linux"):
+        raise RuntimeError("endpoint ownership checks require Linux /proc")
+    owned = process_socket_inodes(process.pid, proc_root)
+    for port in ports:
+        listeners = listening_socket_inodes(port, proc_root)
+        if not listeners or owned.isdisjoint(listeners):
+            raise RuntimeError(f"{name} does not own expected listener on 127.0.0.1:{port}")
+
+
+def wait_for_listener_ownership(
+    name: str,
+    process: subprocess.Popen,
+    ports: tuple[int, ...],
+    timeout: float = 10,
+) -> None:
+    deadline = time.time() + timeout
+    last_error = None
+    while time.time() < deadline:
+        require_processes_alive([(name, process)])
+        try:
+            require_listener_owned(name, process, ports)
+            return
+        except RuntimeError as error:
+            last_error = error
+        time.sleep(0.1)
+    raise RuntimeError(f"endpoint ownership check failed: {last_error}")
+
+
 def bound_logs(directory: Path) -> None:
     marker = b"[... earlier preflight log bytes omitted ...]\n"
     for path in directory.glob("*.log"):
@@ -57,14 +146,16 @@ def readiness_gate(
     python: str, tree: str, runtime_root: Path, diagnostics: Path
 ) -> dict:
     """Prove the installed native runtime keeps a CPU worker out of routing."""
-    processes: list[subprocess.Popen] = []
+    etcd_client, etcd_peer, nats_port, system_port = allocate_loopback_ports(4)
+    nats_token = secrets.token_hex(24)
+    processes: list[tuple[str, subprocess.Popen]] = []
     streams = []
     base_env = {
         **os.environ,
-        "ETCD_ENDPOINTS": "http://127.0.0.1:23790",
-        "NATS_SERVER": "nats://127.0.0.1:42220",
+        "ETCD_ENDPOINTS": f"http://127.0.0.1:{etcd_client}",
+        "NATS_SERVER": f"nats://{nats_token}@127.0.0.1:{nats_port}",
         "DYN_DISCOVERY_BACKEND": "etcd",
-        "DYN_SYSTEM_PORT": "9102",
+        "DYN_SYSTEM_PORT": str(system_port),
         "DYN_START_UNREADY": "true",
         "TMPDIR": str(runtime_root),
         "TMP": str(runtime_root),
@@ -75,12 +166,15 @@ def readiness_gate(
         stream = (diagnostics / log_name).open("w")
         streams.append(stream)
         processes.append(
-            subprocess.Popen(
-                command,
-                env=env,
-                stdout=stream,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
+            (
+                log_name.removesuffix(".log"),
+                subprocess.Popen(
+                    command,
+                    env=env,
+                    stdout=stream,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                ),
             )
         )
 
@@ -91,15 +185,15 @@ def readiness_gate(
                 "--data-dir",
                 str(runtime_root / "etcd"),
                 "--listen-client-urls",
-                "http://127.0.0.1:23790",
+                f"http://127.0.0.1:{etcd_client}",
                 "--advertise-client-urls",
-                "http://127.0.0.1:23790",
+                f"http://127.0.0.1:{etcd_client}",
                 "--listen-peer-urls",
-                "http://127.0.0.1:23800",
+                f"http://127.0.0.1:{etcd_peer}",
                 "--initial-advertise-peer-urls",
-                "http://127.0.0.1:23800",
+                f"http://127.0.0.1:{etcd_peer}",
                 "--initial-cluster",
-                "default=http://127.0.0.1:23800",
+                f"default=http://127.0.0.1:{etcd_peer}",
             ],
             "etcd.log",
             base_env,
@@ -109,14 +203,20 @@ def readiness_gate(
                 os.environ.get("NATS_BIN", "nats-server"),
                 "-js",
                 "-p",
-                "42220",
+                str(nats_port),
+                "--auth",
+                nats_token,
                 "-sd",
                 str(runtime_root / "nats"),
             ],
             "nats.log",
             base_env,
         )
-        time.sleep(2)
+        require_processes_alive(processes)
+        wait_for_listener_ownership(
+            "etcd", processes[0][1], (etcd_client, etcd_peer)
+        )
+        wait_for_listener_ownership("nats", processes[1][1], (nats_port,))
         worker = Path(tree) / "tests" / "router" / "counter_worker.py"
         if not worker.is_file():
             raise RuntimeError("DYNAMO_TREE lacks the readiness counter worker")
@@ -141,20 +241,22 @@ def readiness_gate(
         deadline = time.time() + 90
         last_error = None
         while time.time() < deadline:
-            if processes[-1].poll() is not None:
-                raise RuntimeError(
-                    f"CPU readiness worker exited {processes[-1].returncode}"
-                )
+            require_processes_alive(processes)
             try:
-                response = httpx.get("http://127.0.0.1:9102/health", timeout=2)
+                response = httpx.get(
+                    f"http://127.0.0.1:{system_port}/health", timeout=2
+                )
                 body = response.json()
                 if response.status_code == 200:
                     raise RuntimeError(
                         "CPU readiness worker became ready instead of start_unready"
                     )
                 if response.status_code == 503 and body.get("reason") == "start_unready":
+                    wait_for_listener_ownership(
+                        "worker", processes[-1][1], (system_port,), timeout=2
+                    )
                     refused = httpx.post(
-                        "http://127.0.0.1:9102/engine/ready",
+                        f"http://127.0.0.1:{system_port}/engine/ready",
                         json={"worker_id": "0"},
                         timeout=2,
                     )
@@ -171,7 +273,7 @@ def readiness_gate(
             time.sleep(0.5)
         raise TimeoutError(f"CPU readiness gate timed out: {last_error}")
     finally:
-        stop_processes(processes)
+        stop_processes([process for _, process in processes])
         for stream in streams:
             stream.close()
 
@@ -205,9 +307,9 @@ def main() -> int:
             "--source-commit",
             commit,
         ]
-        attestation = os.environ.get("DYNAMO_BUILD_ATTESTATION")
-        if attestation:
-            command.extend(["--attestation", attestation])
+        build_manifest = os.environ.get("DYNAMO_BUILD_MANIFEST")
+        if build_manifest:
+            command.extend(["--build-manifest", build_manifest])
         report = json.loads(
             subprocess.run(
                 command,
@@ -217,9 +319,9 @@ def main() -> int:
             ).stdout
         )
         binding = report.get("source_binding", {})
-        if binding.get("status") != "verified":
+        if binding.get("status") != "matched":
             raise RuntimeError(
-                "Dynamo runtime/source binding preflight failed: "
+                "Dynamo runtime/source binding preflight mismatch: "
                 f"{binding.get('status', 'missing')}/"
                 f"{binding.get('method', 'unknown')}"
             )

@@ -22,6 +22,8 @@ ID, writes a validator config from `config.example.yaml`, and runs
   ai-dynamo/dynamo#19618), including native `ai-dynamo-runtime` bindings built
   from the recorded checkout, installed in a venv together with vLLM.
 - The `etcd` and `nats-server` binaries.
+- Linux `/proc`, used to prove that the spawned preflight processes own their
+  dynamically allocated loopback listeners.
 - About 9 GB of free GPU memory for the default model, Qwen/Qwen3-0.6B. Each
   worker takes a third of the GPU.
 
@@ -33,8 +35,17 @@ export DYNAMO_TREE=/path/to/dynamo-checkout       # records the commit SHA
 export ETCD_BIN=/path/to/etcd NATS_BIN=/path/to/nats-server
 export VALIDATOR_PYTHON=.rollout/env/bin/python    # created by ./run-tests.sh
 
-# Required before allocating a GPU. This fails unless the Python and native
-# Dynamo distributions are attributable to DYNAMO_TREE.
+# For a non-editable native wheel, the operator writes this unsigned manifest
+# after building and installing the pinned checkout. It matches installed
+# distribution hashes to the named commit; it is not supply-chain provenance.
+$DYNAMO_PYTHON harness/provenance.py \
+  --expected-source "$DYNAMO_TREE" \
+  --source-commit "$(git -C "$DYNAMO_TREE" rev-parse HEAD)" \
+  --write-build-manifest /operator/output/build-manifest.json
+export DYNAMO_BUILD_MANIFEST=/operator/output/build-manifest.json
+
+# Required before allocating a GPU. It uses dynamic ports, unique NATS
+# credentials, child liveness and Linux socket ownership checks.
 python3 harness/preflight.py
 
 # Healthy candidate: expect release.
@@ -56,9 +67,12 @@ refuses to reuse an existing case directory. Each summary records source
 revisions, clean/dirty booleans, Python and package versions, editable-install
 flags, distribution-file hashes for installed packages, and the
 `requirements.txt` hash. Evidence generation requires either local-source
-binding for both `ai-dynamo` and `ai-dynamo-runtime`, or a build attestation
-that binds their installed distribution hashes to the recorded commit. A
-checkout commit by itself is not treated as executed-code identity.
+binding for both `ai-dynamo` and `ai-dynamo-runtime`, or an unsigned build
+manifest that matches their installed distribution hashes to the recorded
+commit. This establishes internal consistency for an operator-generated
+manifest, not independent supply-chain provenance or proof that a binary was
+built exclusively from that source. A checkout commit by itself is not treated
+as executed-code identity.
 It does not record interpreter paths, checkout paths, environment variables,
 hostnames or operating-system inventory.
 
@@ -102,7 +116,7 @@ Schema version 3 reconstructs its command from canonical fields, replaces local
 model and weight paths, hashes free-form engine overrides, and records source
 checkouts separately from executed runtimes, candidate/pinned/unexplained
 request counts, outcomes, and SHA-256 hashes for omitted raw files. Generation
-fails when runtime/source binding is not verified, on missing or duplicate
+fails when runtime/source binding does not match, on missing or duplicate
 validator results, and on absolute paths, IP addresses, URLs, or hostnames in
 publishable metadata. Review the generated document before committing it.
 

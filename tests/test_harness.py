@@ -180,25 +180,81 @@ class CandidateReadinessTests(unittest.TestCase):
 
         self.assertEqual(transitions[0]["status"], 200)
 
-    def test_runtime_binding_must_be_verified(self):
-        run_case.require_verified_runtime(
-            {"source_binding": {"status": "verified", "method": "local_source_tree"}}
+    def test_runtime_binding_must_match(self):
+        run_case.require_matched_runtime(
+            {"source_binding": {"status": "matched", "method": "local_source_tree"}}
         )
-        with self.assertRaisesRegex(RuntimeError, "not verified"):
-            run_case.require_verified_runtime(
-                {"source_binding": {"status": "unverified", "method": "none"}}
+        with self.assertRaisesRegex(RuntimeError, "does not match"):
+            run_case.require_matched_runtime(
+                {"source_binding": {"status": "unbound", "method": "none"}}
             )
 
 
 class PreflightOutputTests(unittest.TestCase):
+    def test_preflight_allocates_distinct_loopback_ports(self):
+        reservations = []
+        for port in (41001, 41002, 41003, 41004):
+            reservation = mock.Mock()
+            reservation.getsockname.return_value = ("127.0.0.1", port)
+            reservations.append(reservation)
+
+        with mock.patch.object(
+            preflight.socket, "socket", side_effect=reservations
+        ):
+            ports = preflight.allocate_loopback_ports(4)
+
+        self.assertEqual(ports, [41001, 41002, 41003, 41004])
+        for reservation in reservations:
+            reservation.bind.assert_called_once_with(("127.0.0.1", 0))
+            reservation.close.assert_called_once_with()
+
+    def test_exited_child_fails_even_if_an_endpoint_could_respond(self):
+        process = mock.Mock(pid=123, returncode=1)
+        process.poll.return_value = 1
+
+        with self.assertRaisesRegex(RuntimeError, "etcd exited 1"):
+            preflight.require_processes_alive([("etcd", process)])
+
+    def test_listener_must_be_owned_by_the_spawned_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc_root = Path(directory)
+            (proc_root / "net").mkdir()
+            fd_root = proc_root / "123" / "fd"
+            fd_root.mkdir(parents=True)
+            os.symlink("socket:[111]", fd_root / "3")
+            header = "sl local_address rem_address st tx tr retr uid timeout inode"
+            listener = (
+                "0: 0100007F:C350 00000000:0000 0A "
+                "00000000:00000000 00:00000000 00000000 0 0 111"
+            )
+            unrelated_listener = (
+                "1: 0100007F:C351 00000000:0000 0A "
+                "00000000:00000000 00:00000000 00000000 0 0 222"
+            )
+            (proc_root / "net" / "tcp").write_text(
+                f"{header}\n{listener}\n{unrelated_listener}\n"
+            )
+            (proc_root / "net" / "tcp6").write_text(f"{header}\n")
+            process = mock.Mock(pid=123)
+
+            with mock.patch.object(preflight.sys, "platform", "linux"):
+                preflight.require_listener_owned(
+                    "etcd", process, (50000,), proc_root=proc_root
+                )
+                with self.assertRaisesRegex(RuntimeError, "does not own"):
+                    preflight.require_listener_owned(
+                        "etcd", process, (50001,), proc_root=proc_root
+                    )
+
     def test_only_bounded_diagnostics_survive_ephemeral_runtime(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "diagnostics"
             observed = {}
             report = {
                 "source_binding": {
-                    "status": "verified",
-                    "method": "build_attestation",
+                    "status": "matched",
+                    "method": "build_manifest",
+                    "trust": "unsigned_build_manifest",
                 },
                 "packages": {
                     "ai-dynamo-runtime": {

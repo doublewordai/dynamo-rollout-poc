@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Emit path-free runtime provenance and verify its source binding."""
+"""Emit path-free runtime provenance and compare its source binding."""
 
 import argparse
 import hashlib
@@ -71,7 +71,7 @@ def distribution_record(name: str, expected_source: Path | None = None) -> dict:
 def source_binding(
     packages: dict[str, dict],
     source_commit: str | None,
-    attestation: Path | None,
+    build_manifest: Path | None,
 ) -> dict:
     missing = [name for name in BOUND_PACKAGES if not packages[name].get("installed")]
     if missing:
@@ -79,15 +79,20 @@ def source_binding(
 
     matches = [packages[name].get("source_tree_match") for name in BOUND_PACKAGES]
     if all(match is True for match in matches):
-        return {"status": "verified", "method": "local_source_tree"}
-    if attestation is not None:
+        return {
+            "status": "matched",
+            "method": "local_source_tree",
+            "trust": "local_install_reference",
+        }
+    if build_manifest is not None:
         try:
-            value = json.loads(attestation.read_text())
+            value = json.loads(build_manifest.read_text())
         except (OSError, json.JSONDecodeError):
-            return {"status": "mismatch", "method": "build_attestation"}
+            return {"status": "mismatch", "method": "build_manifest"}
         expected_hashes = value.get("distribution_files_sha256", {})
         valid = (
             value.get("schema_version") == 1
+            and value.get("manifest_kind") == "unsigned_build_manifest"
             and source_commit is not None
             and value.get("source_commit") == source_commit
             and all(
@@ -97,18 +102,19 @@ def source_binding(
             )
         )
         return {
-            "status": "verified" if valid else "mismatch",
-            "method": "build_attestation",
+            "status": "matched" if valid else "mismatch",
+            "method": "build_manifest",
+            "trust": "unsigned_build_manifest",
         }
     if any(match is False for match in matches):
         return {"status": "mismatch", "method": "local_source_tree"}
-    return {"status": "unverified", "method": "none"}
+    return {"status": "unbound", "method": "none"}
 
 
 def runtime_report(
     expected_source: Path | None = None,
     source_commit: str | None = None,
-    attestation: Path | None = None,
+    build_manifest: Path | None = None,
 ) -> dict:
     packages = {
         name: distribution_record(name, expected_source) for name in PACKAGES
@@ -117,14 +123,14 @@ def runtime_report(
         "python_version": platform.python_version(),
         "packages": packages,
     }
-    if expected_source is not None or attestation is not None:
+    if expected_source is not None or build_manifest is not None:
         result["source_binding"] = source_binding(
-            packages, source_commit, attestation
+            packages, source_commit, build_manifest
         )
     return result
 
 
-def write_attestation(
+def write_build_manifest(
     output: Path, source_commit: str, expected_source: Path
 ) -> dict:
     if not re.fullmatch(r"[0-9a-f]{40}", source_commit):
@@ -136,13 +142,16 @@ def write_attestation(
         text=True,
     ).stdout.strip()
     if actual_commit != source_commit:
-        raise ValueError("source commit does not match the attested checkout")
+        raise ValueError("source commit does not match the manifest checkout")
     packages = {name: distribution_record(name) for name in BOUND_PACKAGES}
     missing = [name for name, value in packages.items() if not value.get("installed")]
     if missing:
-        raise ValueError(f"cannot attest missing distributions: {', '.join(missing)}")
+        raise ValueError(
+            f"cannot write manifest for missing distributions: {', '.join(missing)}"
+        )
     value = {
         "schema_version": 1,
+        "manifest_kind": "unsigned_build_manifest",
         "source_commit": source_commit,
         "distribution_files_sha256": {
             name: packages[name]["distribution_files_sha256"]
@@ -160,22 +169,22 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--expected-source", type=Path)
     parser.add_argument("--source-commit")
-    parser.add_argument("--attestation", type=Path)
-    parser.add_argument("--write-attestation", type=Path)
+    parser.add_argument("--build-manifest", type=Path)
+    parser.add_argument("--write-build-manifest", type=Path)
     args = parser.parse_args()
-    if args.write_attestation:
+    if args.write_build_manifest:
         if not args.source_commit or not args.expected_source:
             parser.error(
-                "--write-attestation requires --source-commit and --expected-source"
+                "--write-build-manifest requires --source-commit and --expected-source"
             )
-        result = write_attestation(
-            args.write_attestation, args.source_commit, args.expected_source
+        result = write_build_manifest(
+            args.write_build_manifest, args.source_commit, args.expected_source
         )
     else:
         result = runtime_report(
             expected_source=args.expected_source,
             source_commit=args.source_commit,
-            attestation=args.attestation,
+            build_manifest=args.build_manifest,
         )
     print(json.dumps(result, sort_keys=True))
 
