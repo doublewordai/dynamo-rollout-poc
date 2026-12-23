@@ -134,6 +134,13 @@ def case_evidence(run: Path) -> dict:
     leak = leak_check(run)
     counted = leak.get("server_validator_count") or {}
     manifest = result.get("manifest", {})
+    provenance = summary.get("provenance", {})
+    dynamo_runtime = dict(provenance.get("dynamo_runtime", {}))
+    binding = dynamo_runtime.pop("source_binding", {})
+    if binding.get("status") != "verified":
+        raise ValueError(
+            "Dynamo runtime/source binding must be verified before publishing evidence"
+        )
     evidence = {
         "case": summary["case"],
         "mode": summary.get("mode"),
@@ -157,17 +164,22 @@ def case_evidence(run: Path) -> dict:
         "unexplained": counted.get("unpinned_requests"),
         "client_errors": leak.get("probe_errors"),
         "validator_seconds": summary.get("validator_seconds"),
-        "source_identity": {
-            "dynamo": {
+        "declared_source": {
+            "dynamo_checkout": {
                 "commit": summary.get("dynamo_commit"),
-                "clean": summary.get("provenance", {}).get("dynamo_source_clean"),
+                "clean": provenance.get("dynamo_source_clean"),
             },
-            "validator": {
+            "validator_checkout": {
                 "commit": manifest.get("validator_commit", summary.get("poc_commit")),
-                "clean": summary.get("provenance", {}).get("poc_source_clean"),
+                "clean": provenance.get("poc_source_clean"),
             },
         },
-        "provenance": summary.get("provenance", {}),
+        "source_runtime_binding": binding,
+        "executed_runtime": {
+            "dynamo": dynamo_runtime,
+            "validator": provenance.get("validator_runtime", {}),
+        },
+        "requirements_sha256": provenance.get("requirements_sha256"),
         "events": selected_events(result),
         "omitted_file_sha256": omitted_hashes(run),
     }
@@ -181,7 +193,7 @@ def build(results: Path) -> dict:
         for run in sorted(results.iterdir())
         if (run / "summary.json").is_file()
     ]
-    return {"schema_version": 2, "cases": cases}
+    return {"schema_version": 3, "cases": cases}
 
 
 def main() -> None:

@@ -1,37 +1,46 @@
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import httpx
 
 from harness import leak_check, run_case, summarise
 
 
 class RuntimeLayoutTests(unittest.TestCase):
-    def test_runtime_environment_stays_under_rollout_root(self):
+    def test_runtime_environment_uses_short_private_ephemeral_tmp(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / ".rollout"
-            environment = run_case.runtime_environment(root, {})
+            environment, managed_tmp = run_case.runtime_environment(root, {})
 
             self.assertEqual(environment["ROLLOUT_ROOT"], str(root))
-            for name, value in environment.items():
-                if name != "ROLLOUT_ROOT":
-                    Path(value).relative_to(root)
             self.assertEqual(
                 environment["PYTHONPYCACHEPREFIX"], str(root / "cache/python")
             )
-            self.assertEqual(environment["TMPDIR"], str(root / "tmp"))
+            self.assertIsNotNone(managed_tmp)
+            self.assertEqual(environment["TMPDIR"], str(managed_tmp))
+            self.assertEqual(environment["TMP"], str(managed_tmp))
+            self.assertEqual(environment["TEMP"], str(managed_tmp))
+            self.assertLess(len(environment["TMPDIR"]), 80)
+            self.assertEqual(managed_tmp.stat().st_mode & 0o777, 0o700)
+            shutil.rmtree(managed_tmp)
 
     def test_runtime_environment_preserves_caller_cache_locations(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / ".rollout"
             caller_cache = Path(directory) / "shared-huggingface"
-            environment = run_case.runtime_environment(
+            caller_tmp = Path(directory) / "caller-tmp"
+            environment, managed_tmp = run_case.runtime_environment(
                 root,
                 {
                     "HF_HOME": str(caller_cache),
                     "TRITON_CACHE_DIR": str(Path(directory) / "shared-triton"),
+                    "TMPDIR": str(caller_tmp),
                 },
             )
 
@@ -43,7 +52,9 @@ class RuntimeLayoutTests(unittest.TestCase):
             self.assertEqual(
                 environment["TORCH_HOME"], str(root / "cache" / "torch")
             )
-            self.assertEqual(environment["TMPDIR"], str(root / "tmp"))
+            self.assertEqual(environment["TMPDIR"], str(caller_tmp))
+            self.assertEqual(environment["TMP"], str(caller_tmp))
+            self.assertIsNone(managed_tmp)
 
     def test_shell_runtime_environment_preserves_caller_caches(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -55,7 +66,12 @@ class RuntimeLayoutTests(unittest.TestCase):
                 f'configure_rollout_environment "{root}"\n'
                 'printf "%s\\n%s\\n" "$HF_HOME" "$TMPDIR"\n'
             )
-            environment = {**os.environ, "HF_HOME": str(caller_cache)}
+            caller_tmp = Path(directory) / "caller-tmp"
+            environment = {
+                **os.environ,
+                "HF_HOME": str(caller_cache),
+                "TMPDIR": str(caller_tmp),
+            }
 
             result = subprocess.run(
                 ["bash", "-c", command],
@@ -67,8 +83,36 @@ class RuntimeLayoutTests(unittest.TestCase):
 
             self.assertEqual(
                 result.stdout.splitlines(),
-                [str(caller_cache), str(root / "tmp")],
+                [str(caller_cache), str(caller_tmp)],
             )
+
+    def test_shell_runtime_environment_cleans_managed_tmp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / ".rollout"
+            script = Path(__file__).resolve().parents[1] / "runtime-env.sh"
+            command = (
+                f'source "{script}"\n'
+                f'configure_rollout_environment "{root}"\n'
+                'managed_tmp="$ROLLOUT_MANAGED_TMP"\n'
+                'cleanup_rollout_environment\n'
+                'printf "%s\\n" "$managed_tmp"\n'
+                'test ! -e "$managed_tmp"\n'
+            )
+            environment = {
+                name: value
+                for name, value in os.environ.items()
+                if name not in {"TMPDIR", "TMP", "TEMP"}
+            }
+
+            result = subprocess.run(
+                ["bash", "-c", command],
+                env=environment,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+        self.assertTrue(result.stdout.strip().startswith("/tmp/dynamo-rollout."))
 
     def test_case_config_writes_artifacts_directly_under_case(self):
         artifacts = Path("/rollout/runs/kv-good/validator-artifacts")
@@ -107,6 +151,43 @@ class RuntimeLayoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(RuntimeError, "expected one"):
                 run_case.record_validator_result({}, Path(directory))
+
+
+class CandidateReadinessTests(unittest.TestCase):
+    def test_start_unready_is_the_only_accepted_initial_state(self):
+        transitions = []
+        response = httpx.Response(503, json={"reason": "start_unready"})
+
+        with mock.patch.object(run_case.httpx, "get", return_value=response):
+            health = run_case.wait_for_start_unready(
+                "http://candidate", transitions, timeout=1, interval=0
+            )
+
+        self.assertEqual(health, {"reason": "start_unready"})
+        self.assertEqual(transitions[0]["status"], 503)
+
+    def test_premature_ready_fails_without_waiting_for_timeout(self):
+        transitions = []
+        response = httpx.Response(200, json={"status": "ready"})
+
+        with mock.patch.object(run_case.httpx, "get", return_value=response):
+            with self.assertRaisesRegex(
+                run_case.ReadinessPreconditionFailed, "became ready before"
+            ):
+                run_case.wait_for_start_unready(
+                    "http://candidate", transitions, timeout=900, interval=0
+                )
+
+        self.assertEqual(transitions[0]["status"], 200)
+
+    def test_runtime_binding_must_be_verified(self):
+        run_case.require_verified_runtime(
+            {"source_binding": {"status": "verified", "method": "local_source_tree"}}
+        )
+        with self.assertRaisesRegex(RuntimeError, "not verified"):
+            run_case.require_verified_runtime(
+                {"source_binding": {"status": "unverified", "method": "none"}}
+            )
 
 
 class HarnessReleaseStateTests(unittest.TestCase):

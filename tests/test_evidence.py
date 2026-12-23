@@ -37,6 +37,24 @@ class EvidenceTests(unittest.TestCase):
                 "dynamo_source_clean": True,
                 "poc_source_clean": True,
                 "requirements_sha256": "c" * 64,
+                "dynamo_runtime": {
+                    "python_version": "3.12.0",
+                    "packages": {
+                        "ai-dynamo": {"installed": True},
+                        "ai-dynamo-runtime": {
+                            "installed": True,
+                            "distribution_files_sha256": "d" * 64,
+                        },
+                    },
+                    "source_binding": {
+                        "status": "verified",
+                        "method": "build_attestation",
+                    },
+                },
+                "validator_runtime": {
+                    "python_version": "3.12.0",
+                    "packages": {"httpx": {"installed": True}},
+                },
             },
         }
         (run / "summary.json").write_text(json.dumps(summary))
@@ -84,33 +102,22 @@ class EvidenceTests(unittest.TestCase):
 
         encoded = json.dumps(document)
         case = document["cases"][0]
+        self.assertEqual(document["schema_version"], 3)
         self.assertEqual(case["candidate_requests"], 10)
         self.assertEqual(case["pinned_accounted"], 10)
         self.assertEqual(case["unexplained"], 0)
         self.assertEqual(case["model"], "example/model")
         self.assertEqual(
-            case["source_identity"]["dynamo"],
+            case["declared_source"]["dynamo_checkout"],
             {"commit": "a" * 40, "clean": True},
         )
+        self.assertEqual(case["source_runtime_binding"]["status"], "verified")
+        self.assertIn("ai-dynamo-runtime", case["executed_runtime"]["dynamo"]["packages"])
         self.assertIn("frontend-0.log", case["omitted_file_sha256"])
         self.assertEqual(case["events"][0]["event"], "isolation_counted")
         self.assertNotIn("private_field", encoded)
         self.assertNotIn("/" + "Users/", encoded)
         self.assertNotIn("private raw text", encoded)
-
-    def test_runtime_environment_stays_under_rollout_root(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / ".rollout"
-            environment = run_case.runtime_environment(root, environ={})
-
-            self.assertEqual(environment["ROLLOUT_ROOT"], str(root))
-            for name, value in environment.items():
-                if name != "ROLLOUT_ROOT":
-                    Path(value).relative_to(root)
-            self.assertEqual(
-                environment["PYTHONPYCACHEPREFIX"], str(root / "cache/python")
-            )
-            self.assertEqual(environment["TMPDIR"], str(root / "tmp"))
 
     def test_case_config_writes_artifacts_directly_under_case(self):
         artifacts = Path("/rollout/runs/kv-good/validator-artifacts")
@@ -240,6 +247,20 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotIn("/mnt/models", json.dumps(case))
         self.assertNotIn("/private/weights", json.dumps(case))
 
+    def test_unverified_runtime_binding_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = self.write_run(Path(directory))
+            summary_path = run / "summary.json"
+            summary = json.loads(summary_path.read_text())
+            summary["provenance"]["dynamo_runtime"]["source_binding"] = {
+                "status": "unverified",
+                "method": "none",
+            }
+            summary_path.write_text(json.dumps(summary))
+
+            with self.assertRaisesRegex(ValueError, "binding must be verified"):
+                evidence.case_evidence(run)
+
     def test_document_sanitizer_allows_only_exact_canonical_local_tokens(self):
         sanitize.assert_document_sanitized(
             {"model": "<model>/Qwen3", "weights": "<weights>/da87bfb"}
@@ -365,6 +386,56 @@ class ProvenanceTests(unittest.TestCase):
         self.assertTrue(record["editable"])
         self.assertIn("distribution_files_sha256", record)
         self.assertNotIn("content_sha256", record)
+
+    def test_native_runtime_is_in_provenance_package_set(self):
+        self.assertIn("ai-dynamo-runtime", provenance.PACKAGES)
+
+    def test_source_binding_requires_both_dynamo_distributions(self):
+        packages = {
+            "ai-dynamo": {"installed": True, "source_tree_match": True},
+            "ai-dynamo-runtime": {"installed": False},
+        }
+
+        binding = provenance.source_binding(packages, "a" * 40, None)
+
+        self.assertEqual(binding["status"], "mismatch")
+        self.assertEqual(binding["missing"], ["ai-dynamo-runtime"])
+
+    def test_build_attestation_binds_commit_and_distribution_hashes(self):
+        packages = {
+            "ai-dynamo": {
+                "installed": True,
+                "source_tree_match": True,
+                "distribution_files_sha256": "a" * 64,
+            },
+            "ai-dynamo-runtime": {
+                "installed": True,
+                "source_tree_match": False,
+                "distribution_files_sha256": "b" * 64,
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            attestation = Path(directory) / "attestation.json"
+            attestation.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "source_commit": "c" * 40,
+                        "distribution_files_sha256": {
+                            "ai-dynamo": "a" * 64,
+                            "ai-dynamo-runtime": "b" * 64,
+                        },
+                    }
+                )
+            )
+
+            binding = provenance.source_binding(packages, "c" * 40, attestation)
+            wrong_commit = provenance.source_binding(
+                packages, "d" * 40, attestation
+            )
+
+        self.assertEqual(binding, {"status": "verified", "method": "build_attestation"})
+        self.assertEqual(wrong_commit["status"], "mismatch")
 
 
 if __name__ == "__main__":

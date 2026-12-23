@@ -13,10 +13,15 @@ summary.json. Use leak_check.py and summarise.py to read it.
 
 Environment:
   DYNAMO_PYTHON  python of a venv with ai-dynamo and vLLM installed (required)
-  DYNAMO_TREE    Dynamo checkout that venv was built from, for the commit SHA
+  DYNAMO_TREE    Dynamo checkout used to build that runtime (required)
+  DYNAMO_BUILD_ATTESTATION  immutable-image binding for non-editable wheels
   ETCD_BIN, NATS_BIN  etcd and nats-server binaries (default: on PATH)
   VALIDATOR_PYTHON    python with requirements.txt installed (default: this one)
   ROLLOUT_ROOT        repo-managed run state (default: <repo>/.rollout)
+
+Caller-provided cache and temporary directories are preserved. Without a caller
+temporary directory, short private IPC state is created under the system temp
+directory and deleted after the run.
 """
 import argparse
 import hashlib
@@ -27,6 +32,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -54,6 +60,10 @@ class HarnessInterrupted(Exception):
     pass
 
 
+class ReadinessPreconditionFailed(RuntimeError):
+    pass
+
+
 def interrupt_handler(signum, _frame) -> None:
     raise HarnessInterrupted(f"received signal {signum}")
 
@@ -61,9 +71,17 @@ def interrupt_handler(signum, _frame) -> None:
 def runtime_environment(
     root: Path,
     environ: Mapping[str, str] | None = None,
-) -> dict[str, str]:
+) -> tuple[dict[str, str], Path | None]:
     source = os.environ if environ is None else environ
     cache = root / "cache"
+    caller_tmp = source.get("TMPDIR") or source.get("TMP") or source.get("TEMP")
+    managed_tmp = None
+    if caller_tmp:
+        default_tmp = Path(caller_tmp)
+    else:
+        managed_tmp = Path(tempfile.mkdtemp(prefix="dynamo-rollout-"))
+        managed_tmp.chmod(0o700)
+        default_tmp = managed_tmp
     paths = {
         "ROLLOUT_ROOT": root,
         "PYTHONPYCACHEPREFIX": cache / "python",
@@ -81,13 +99,61 @@ def runtime_environment(
         "VLLM_CACHE_ROOT": Path(
             source.get("VLLM_CACHE_ROOT") or cache / "vllm"
         ),
-        "TMPDIR": root / "tmp",
-        "TMP": root / "tmp",
-        "TEMP": root / "tmp",
+        "TMPDIR": Path(source.get("TMPDIR") or default_tmp),
+        "TMP": Path(source.get("TMP") or default_tmp),
+        "TEMP": Path(source.get("TEMP") or default_tmp),
     }
     for path in set(paths.values()):
         Path(path).mkdir(parents=True, exist_ok=True)
-    return {name: str(path) for name, path in paths.items()}
+    return {name: str(path) for name, path in paths.items()}, managed_tmp
+
+
+def wait_for_start_unready(
+    admin: str,
+    transitions: list[dict[str, object]],
+    timeout: float = 180,
+    interval: float = 1,
+) -> dict:
+    """Wait for the one valid pre-admission state and fail on premature readiness."""
+    deadline = time.time() + timeout
+    last_state: tuple[object, object] | None = None
+    last_error: Exception | None = None
+    while time.time() < deadline:
+        try:
+            response = httpx.get(f"{admin}/health", timeout=5)
+            try:
+                body = response.json()
+            except ValueError:
+                body = {}
+            reason = body.get("reason") if isinstance(body, dict) else None
+            state = (response.status_code, reason)
+            if state != last_state:
+                transitions.append(
+                    {
+                        "status": response.status_code,
+                        "reason": reason,
+                        "elapsed_seconds": round(timeout - (deadline - time.time()), 1),
+                    }
+                )
+                last_state = state
+            if response.status_code == 503 and reason == "start_unready":
+                return body
+            if 200 <= response.status_code < 300:
+                raise ReadinessPreconditionFailed(
+                    "candidate became ready before the required start_unready hold; "
+                    "the installed Dynamo runtime does not satisfy the rollout precondition"
+                )
+        except ReadinessPreconditionFailed:
+            raise
+        except Exception as error:  # noqa: BLE001
+            last_error = error
+        for name, process in procs:
+            if process.poll() is not None:
+                raise RuntimeError(
+                    f"{name} exited ({process.returncode}) while waiting for candidate hold"
+                )
+        time.sleep(interval)
+    raise TimeoutError(f"timed out waiting for candidate /health start_unready: {last_error}")
 
 
 def render_case_config(template: str, artifacts: Path) -> str:
@@ -248,9 +314,21 @@ def git_clean(path: str) -> bool:
     return not result.stdout
 
 
-def runtime_provenance(python: str) -> dict:
+def runtime_provenance(
+    python: str,
+    source_tree: str | None = None,
+    source_commit: str | None = None,
+    attestation: str | None = None,
+) -> dict:
+    command = [python, str(REPO / "harness" / "provenance.py")]
+    if source_tree:
+        command.extend(["--expected-source", source_tree])
+    if source_commit:
+        command.extend(["--source-commit", source_commit])
+    if attestation:
+        command.extend(["--attestation", attestation])
     result = subprocess.run(
-        [python, str(REPO / "harness" / "provenance.py")],
+        command,
         capture_output=True,
         text=True,
         check=True,
@@ -260,6 +338,16 @@ def runtime_provenance(python: str) -> dict:
 
 def file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def require_verified_runtime(report: dict) -> None:
+    binding = report.get("source_binding", {})
+    if binding.get("status") != "verified":
+        raise RuntimeError(
+            "Dynamo runtime/source binding is not verified "
+            f"({binding.get('status', 'missing')}/{binding.get('method', 'unknown')}); "
+            "use an editable native build from DYNAMO_TREE or provide a build attestation"
+        )
 
 
 def sanitized_command(args: argparse.Namespace) -> list[str]:
@@ -297,9 +385,6 @@ def main() -> int:
     if not configured_root.is_absolute():
         configured_root = REPO / configured_root
     rollout_root = configured_root.resolve()
-    runtime_env = runtime_environment(rollout_root)
-    os.environ.update(runtime_env)
-    sys.pycache_prefix = runtime_env["PYTHONPYCACHEPREFIX"]
     py = os.environ["DYNAMO_PYTHON"]
     validator_py = os.environ.get("VALIDATOR_PYTHON", sys.executable)
     commit = git_head(os.environ.get("DYNAMO_TREE"))
@@ -318,6 +403,15 @@ def main() -> int:
     if out.exists():
         sys.exit(f"{out} already exists; pick another --case or remove it yourself")
     out.mkdir(parents=True)
+    runtime_env, managed_tmp = runtime_environment(rollout_root)
+    os.environ.update(runtime_env)
+    sys.pycache_prefix = runtime_env["PYTHONPYCACHEPREFIX"]
+    dynamo_runtime = runtime_provenance(
+        py,
+        source_tree=os.environ["DYNAMO_TREE"],
+        source_commit=commit,
+        attestation=os.environ.get("DYNAMO_BUILD_ATTESTATION"),
+    )
     summary: dict = {"case": args.case, "mode": args.mode, "model": args.model,
                      "candidate_parser": args.candidate_parser,
                      # Name only: a full local path is host detail.
@@ -330,11 +424,21 @@ def main() -> int:
                      "provenance": {
                          "dynamo_source_clean": git_clean(os.environ["DYNAMO_TREE"]),
                          "poc_source_clean": git_clean(str(REPO)),
-                         "dynamo_runtime": runtime_provenance(py),
+                         "dynamo_runtime": dynamo_runtime,
                          "validator_runtime": runtime_provenance(validator_py),
                          "requirements_sha256": file_sha256(REPO / "requirements.txt"),
                      },
                      "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+
+    try:
+        require_verified_runtime(dynamo_runtime)
+    except RuntimeError as error:
+        summary["harness_error"] = repr(error)
+        if managed_tmp is not None:
+            shutil.rmtree(managed_tmp, ignore_errors=True)
+        (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        log(f"harness error: {error!r}")
+        return 3
 
     base_env = {**os.environ, **runtime_env,
                 "ETCD_ENDPOINTS": f"http://127.0.0.1:{ETCD_PORT}",
@@ -376,10 +480,6 @@ def main() -> int:
               {**base_env, "DYN_SYSTEM_PORT": str(CANDIDATE_SYS), "DYN_START_UNREADY": "true"}, out)
         admin = f"http://127.0.0.1:{CANDIDATE_SYS}"
 
-        def held():
-            r = httpx.get(f"{admin}/health", timeout=5)
-            return r.status_code == 503 and r.json().get("reason") == "start_unready"
-
         def engine_up():
             # A wrong worker_id returns 409 naming this worker once its endpoint is registered.
             r = httpx.post(f"{admin}/engine/ready", json={"worker_id": "0"}, timeout=5)
@@ -396,10 +496,11 @@ def main() -> int:
                 ids.update(str(i["instance_id"]) for i in unready)
             return ids
 
-        wait_until(held, 900, "candidate /health start_unready", 3)
+        health_transitions: list[dict[str, object]] = []
+        summary["candidate_health_transitions"] = health_transitions
+        summary["held_health"] = wait_for_start_unready(admin, health_transitions)
         cand_id = str(wait_until(engine_up, 900, "candidate endpoint registered", 3))
         summary["candidate_worker_id"] = cand_id
-        summary["held_health"] = httpx.get(f"{admin}/health", timeout=5).json()
         summary["discovered_unready"] = sorted(wait_until(discovered, 120,
                                                           "frontends list candidate unready"))
         log(f"candidate {cand_id} held and discovered unready")
@@ -446,6 +547,8 @@ def main() -> int:
         stop_all()
         for d in ("etcd-data", "nats-data"):
             shutil.rmtree(out / d, ignore_errors=True)
+        if managed_tmp is not None:
+            shutil.rmtree(managed_tmp, ignore_errors=True)
         (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         log(f"summary written to {out / 'summary.json'}")
 

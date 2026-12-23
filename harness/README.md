@@ -19,7 +19,8 @@ ID, writes a validator config from `config.example.yaml`, and runs
 ## Requirements
 
 - A Dynamo build that includes the readiness stack (ai-dynamo/dynamo#19598 to
-  ai-dynamo/dynamo#19618), installed in a venv together with vLLM.
+  ai-dynamo/dynamo#19618), including native `ai-dynamo-runtime` bindings built
+  from the recorded checkout, installed in a venv together with vLLM.
 - The `etcd` and `nats-server` binaries.
 - About 9 GB of free GPU memory for the default model, Qwen/Qwen3-0.6B. Each
   worker takes a third of the GPU.
@@ -31,6 +32,10 @@ export DYNAMO_PYTHON=/path/to/dynamo-venv/bin/python
 export DYNAMO_TREE=/path/to/dynamo-checkout       # records the commit SHA
 export ETCD_BIN=/path/to/etcd NATS_BIN=/path/to/nats-server
 export VALIDATOR_PYTHON=.rollout/env/bin/python    # created by ./run-tests.sh
+
+# Required before allocating a GPU. This fails unless the Python and native
+# Dynamo distributions are attributable to DYNAMO_TREE.
+python3 harness/preflight.py
 
 # Healthy candidate: expect release.
 python3 harness/run_case.py --mode kv --case kv-good
@@ -50,10 +55,17 @@ python3 harness/summarise.py  # writes .rollout/runs/aggregate.md
 refuses to reuse an existing case directory. Each summary records source
 revisions, clean/dirty booleans, Python and package versions, editable-install
 flags, distribution-file hashes for installed packages, and the
-`requirements.txt` hash. For editable installs, the pinned source commit plus
-the clean-tree flag identifies the source; the distribution hash does not.
+`requirements.txt` hash. Evidence generation requires either local-source
+binding for both `ai-dynamo` and `ai-dynamo-runtime`, or a build attestation
+that binds their installed distribution hashes to the recorded commit. A
+checkout commit by itself is not treated as executed-code identity.
 It does not record interpreter paths, checkout paths, environment variables,
 hostnames or operating-system inventory.
+
+Temporary IPC state is not a run artifact. Caller-provided `TMPDIR`, `TMP` and
+`TEMP` are preserved. Otherwise the harness creates a short private system-temp
+directory and removes it in `finally`; durable run state still defaults to
+`.rollout/`.
 
 No container image runs here, so the run metadata records
 `dynamo_image: source-build:<dynamo_commit>` instead of an image digest.
@@ -86,13 +98,13 @@ do not commit them. Build a path-free aggregate document instead:
 python3 harness/evidence.py  # writes .rollout/runs/evidence.json
 ```
 
-The document reconstructs its command from canonical fields, replaces local
+Schema version 3 reconstructs its command from canonical fields, replaces local
 model and weight paths, hashes free-form engine overrides, and records source
-and runtime provenance, candidate/pinned/unexplained request counts, outcomes,
-and SHA-256 hashes for omitted raw files. Generation fails on missing or
-duplicate validator results and on absolute paths, IP addresses, URLs, or
-hostnames in publishable metadata. Review the generated document before
-committing it.
+checkouts separately from executed runtimes, candidate/pinned/unexplained
+request counts, outcomes, and SHA-256 hashes for omitted raw files. Generation
+fails when runtime/source binding is not verified, on missing or duplicate
+validator results, and on absolute paths, IP addresses, URLs, or hostnames in
+publishable metadata. Review the generated document before committing it.
 
 ## Limits
 

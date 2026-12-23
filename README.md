@@ -128,8 +128,10 @@ out of scope here, but the signals it needs are in scope.
 
 Repo-managed run state defaults to the disposable `.rollout/` tree through
 `ROLLOUT_ROOT`. Caller-provided model, compiler and package cache locations are
-preserved and may therefore live outside that tree. The referenced runbooks
-document managed output paths where relevant.
+preserved and may therefore live outside that tree. Temporary IPC paths are
+also preserved when provided; otherwise the harness creates and removes a short
+private system-temp directory. Temporary IPC and reusable caches are not run
+artifacts. The referenced runbooks document durable output paths where relevant.
 
 ## Contributing
 
