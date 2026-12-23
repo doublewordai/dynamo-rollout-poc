@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,7 +12,7 @@ class RuntimeLayoutTests(unittest.TestCase):
     def test_runtime_environment_stays_under_rollout_root(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / ".rollout"
-            environment = run_case.runtime_environment(root)
+            environment = run_case.runtime_environment(root, {})
 
             self.assertEqual(environment["ROLLOUT_ROOT"], str(root))
             for name, value in environment.items():
@@ -20,6 +22,53 @@ class RuntimeLayoutTests(unittest.TestCase):
                 environment["PYTHONPYCACHEPREFIX"], str(root / "cache/python")
             )
             self.assertEqual(environment["TMPDIR"], str(root / "tmp"))
+
+    def test_runtime_environment_preserves_caller_cache_locations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / ".rollout"
+            caller_cache = Path(directory) / "shared-huggingface"
+            environment = run_case.runtime_environment(
+                root,
+                {
+                    "HF_HOME": str(caller_cache),
+                    "TRITON_CACHE_DIR": str(Path(directory) / "shared-triton"),
+                },
+            )
+
+            self.assertEqual(environment["HF_HOME"], str(caller_cache))
+            self.assertEqual(
+                environment["TRITON_CACHE_DIR"],
+                str(Path(directory) / "shared-triton"),
+            )
+            self.assertEqual(
+                environment["TORCH_HOME"], str(root / "cache" / "torch")
+            )
+            self.assertEqual(environment["TMPDIR"], str(root / "tmp"))
+
+    def test_shell_runtime_environment_preserves_caller_caches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / ".rollout"
+            caller_cache = Path(directory) / "shared-huggingface"
+            script = Path(__file__).resolve().parents[1] / "runtime-env.sh"
+            command = (
+                f'source "{script}"\n'
+                f'configure_rollout_environment "{root}"\n'
+                'printf "%s\\n%s\\n" "$HF_HOME" "$TMPDIR"\n'
+            )
+            environment = {**os.environ, "HF_HOME": str(caller_cache)}
+
+            result = subprocess.run(
+                ["bash", "-c", command],
+                env=environment,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            self.assertEqual(
+                result.stdout.splitlines(),
+                [str(caller_cache), str(root / "tmp")],
+            )
 
     def test_case_config_writes_artifacts_directly_under_case(self):
         artifacts = Path("/rollout/runs/kv-good/validator-artifacts")

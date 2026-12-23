@@ -14,7 +14,7 @@ Environment:
   DYNAMO_PYTHON  python of a venv with ai-dynamo + vLLM installed (required)
   ETCD_BIN, NATS_BIN  etcd and nats-server binaries (default: on PATH)
   MODEL          default Qwen/Qwen3-0.6B
-  ROLLOUT_ROOT   all generated state (default: <repo>/.rollout)
+  ROLLOUT_ROOT   repo-managed run state (default: <repo>/.rollout)
   OUT            output directory (default: ROLLOUT_ROOT/repro/parser-mismatch)
 """
 import json
@@ -47,14 +47,17 @@ CACHE = ROLLOUT_ROOT / "cache"
 RUNTIME_ENV = {
     "ROLLOUT_ROOT": str(ROLLOUT_ROOT),
     "PYTHONPYCACHEPREFIX": str(CACHE / "python"),
-    "PIP_CACHE_DIR": str(CACHE / "pip"),
-    "UV_CACHE_DIR": str(CACHE / "uv"),
-    "XDG_CACHE_HOME": str(CACHE / "xdg"),
-    "HF_HOME": str(CACHE / "huggingface"),
-    "TORCH_HOME": str(CACHE / "torch"),
-    "TRITON_CACHE_DIR": str(CACHE / "triton"),
-    "CUDA_CACHE_PATH": str(CACHE / "cuda"),
-    "VLLM_CACHE_ROOT": str(CACHE / "vllm"),
+    "PIP_CACHE_DIR": os.environ.get("PIP_CACHE_DIR") or str(CACHE / "pip"),
+    "UV_CACHE_DIR": os.environ.get("UV_CACHE_DIR") or str(CACHE / "uv"),
+    "XDG_CACHE_HOME": os.environ.get("XDG_CACHE_HOME") or str(CACHE / "xdg"),
+    "HF_HOME": os.environ.get("HF_HOME") or str(CACHE / "huggingface"),
+    "TORCH_HOME": os.environ.get("TORCH_HOME") or str(CACHE / "torch"),
+    "TRITON_CACHE_DIR": os.environ.get("TRITON_CACHE_DIR")
+    or str(CACHE / "triton"),
+    "CUDA_CACHE_PATH": os.environ.get("CUDA_CACHE_PATH")
+    or str(CACHE / "cuda"),
+    "VLLM_CACHE_ROOT": os.environ.get("VLLM_CACHE_ROOT")
+    or str(CACHE / "vllm"),
     "TMPDIR": str(ROLLOUT_ROOT / "tmp"),
     "TMP": str(ROLLOUT_ROOT / "tmp"),
     "TEMP": str(ROLLOUT_ROOT / "tmp"),

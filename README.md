@@ -126,9 +126,10 @@ out of scope here, but the signals it needs are in scope.
 - [`repro/parser-mismatch/`](repro/parser-mismatch/) owns the parser limitation
   reproducer.
 
-All generated state is contained under `ROLLOUT_ROOT`, which defaults to the
-single disposable `.rollout/` tree. The referenced runbooks document paths
-within that tree where relevant.
+Repo-managed run state defaults to the disposable `.rollout/` tree through
+`ROLLOUT_ROOT`. Caller-provided model, compiler and package cache locations are
+preserved and may therefore live outside that tree. The referenced runbooks
+document managed output paths where relevant.
 
 ## Contributing
 

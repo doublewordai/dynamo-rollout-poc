@@ -16,7 +16,7 @@ Environment:
   DYNAMO_TREE    Dynamo checkout that venv was built from, for the commit SHA
   ETCD_BIN, NATS_BIN  etcd and nats-server binaries (default: on PATH)
   VALIDATOR_PYTHON    python with requirements.txt installed (default: this one)
-  ROLLOUT_ROOT        all generated state (default: <repo>/.rollout)
+  ROLLOUT_ROOT        repo-managed run state (default: <repo>/.rollout)
 """
 import argparse
 import json
@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 
 import httpx
@@ -51,19 +52,29 @@ def interrupt_handler(signum, _frame) -> None:
     raise HarnessInterrupted(f"received signal {signum}")
 
 
-def runtime_environment(root: Path) -> dict[str, str]:
+def runtime_environment(
+    root: Path,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    source = os.environ if environ is None else environ
     cache = root / "cache"
     paths = {
         "ROLLOUT_ROOT": root,
         "PYTHONPYCACHEPREFIX": cache / "python",
-        "PIP_CACHE_DIR": cache / "pip",
-        "UV_CACHE_DIR": cache / "uv",
-        "XDG_CACHE_HOME": cache / "xdg",
-        "HF_HOME": cache / "huggingface",
-        "TORCH_HOME": cache / "torch",
-        "TRITON_CACHE_DIR": cache / "triton",
-        "CUDA_CACHE_PATH": cache / "cuda",
-        "VLLM_CACHE_ROOT": cache / "vllm",
+        "PIP_CACHE_DIR": Path(source.get("PIP_CACHE_DIR") or cache / "pip"),
+        "UV_CACHE_DIR": Path(source.get("UV_CACHE_DIR") or cache / "uv"),
+        "XDG_CACHE_HOME": Path(source.get("XDG_CACHE_HOME") or cache / "xdg"),
+        "HF_HOME": Path(source.get("HF_HOME") or cache / "huggingface"),
+        "TORCH_HOME": Path(source.get("TORCH_HOME") or cache / "torch"),
+        "TRITON_CACHE_DIR": Path(
+            source.get("TRITON_CACHE_DIR") or cache / "triton"
+        ),
+        "CUDA_CACHE_PATH": Path(
+            source.get("CUDA_CACHE_PATH") or cache / "cuda"
+        ),
+        "VLLM_CACHE_ROOT": Path(
+            source.get("VLLM_CACHE_ROOT") or cache / "vllm"
+        ),
         "TMPDIR": root / "tmp",
         "TMP": root / "tmp",
         "TEMP": root / "tmp",
