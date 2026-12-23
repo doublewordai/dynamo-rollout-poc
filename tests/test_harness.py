@@ -9,7 +9,7 @@ from unittest import mock
 
 import httpx
 
-from harness import leak_check, run_case, summarise
+from harness import leak_check, preflight, run_case, summarise
 
 
 class RuntimeLayoutTests(unittest.TestCase):
@@ -187,6 +187,64 @@ class CandidateReadinessTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "not verified"):
             run_case.require_verified_runtime(
                 {"source_binding": {"status": "unverified", "method": "none"}}
+            )
+
+
+class PreflightOutputTests(unittest.TestCase):
+    def test_only_bounded_diagnostics_survive_ephemeral_runtime(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "diagnostics"
+            observed = {}
+            report = {
+                "source_binding": {
+                    "status": "verified",
+                    "method": "build_attestation",
+                },
+                "packages": {
+                    "ai-dynamo-runtime": {
+                        "installed": True,
+                        "distribution_files_sha256": "a" * 64,
+                    }
+                },
+            }
+
+            def fake_gate(_python, _tree, runtime_root, diagnostics):
+                observed["runtime_root"] = runtime_root
+                (runtime_root / "etcd").mkdir()
+                (runtime_root / "etcd" / "member.db").write_bytes(b"service state")
+                for name in ("etcd.log", "nats.log", "worker.log"):
+                    (diagnostics / name).write_bytes(b"x" * (preflight.LOG_LIMIT_BYTES + 100))
+                return {
+                    "status": "passed",
+                    "health_status": 503,
+                    "health_reason": "start_unready",
+                    "wrong_worker_release_status": 409,
+                }
+
+            completed = subprocess.CompletedProcess(
+                args=[], returncode=0, stdout=json.dumps(report), stderr=""
+            )
+            environment = {
+                "DYNAMO_PYTHON": "/runtime/python",
+                "DYNAMO_TREE": "/source/dynamo",
+            }
+            with mock.patch.dict(os.environ, environment, clear=True), mock.patch(
+                "sys.argv", ["preflight.py", "--output-dir", str(output)]
+            ), mock.patch.object(preflight, "git_head", return_value="b" * 40), mock.patch.object(
+                preflight.subprocess, "run", return_value=completed
+            ), mock.patch.object(preflight, "readiness_gate", side_effect=fake_gate):
+                self.assertEqual(preflight.main(), 0)
+
+            self.assertFalse(observed["runtime_root"].exists())
+            self.assertEqual(
+                {path.name for path in output.iterdir()},
+                {"etcd.log", "nats.log", "worker.log", "report.json"},
+            )
+            self.assertTrue(
+                all(
+                    path.stat().st_size <= preflight.LOG_LIMIT_BYTES
+                    for path in output.glob("*.log")
+                )
             )
 
 

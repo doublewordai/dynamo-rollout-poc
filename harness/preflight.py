@@ -16,6 +16,7 @@ from pathlib import Path
 import httpx
 
 REPO = Path(__file__).resolve().parent.parent
+LOG_LIMIT_BYTES = 64 * 1024
 
 
 def git_head(tree: str) -> str:
@@ -44,7 +45,17 @@ def stop_processes(processes: list[subprocess.Popen]) -> None:
             os.killpg(process.pid, signal.SIGKILL)
 
 
-def readiness_gate(python: str, tree: str, root: Path) -> dict:
+def bound_logs(directory: Path) -> None:
+    marker = b"[... earlier preflight log bytes omitted ...]\n"
+    for path in directory.glob("*.log"):
+        content = path.read_bytes()
+        if len(content) > LOG_LIMIT_BYTES:
+            path.write_bytes(marker + content[-(LOG_LIMIT_BYTES - len(marker)) :])
+
+
+def readiness_gate(
+    python: str, tree: str, runtime_root: Path, diagnostics: Path
+) -> dict:
     """Prove the installed native runtime keeps a CPU worker out of routing."""
     processes: list[subprocess.Popen] = []
     streams = []
@@ -55,13 +66,13 @@ def readiness_gate(python: str, tree: str, root: Path) -> dict:
         "DYN_DISCOVERY_BACKEND": "etcd",
         "DYN_SYSTEM_PORT": "9102",
         "DYN_START_UNREADY": "true",
-        "TMPDIR": str(root),
-        "TMP": str(root),
-        "TEMP": str(root),
+        "TMPDIR": str(runtime_root),
+        "TMP": str(runtime_root),
+        "TEMP": str(runtime_root),
     }
 
     def start(command: list[str], log_name: str, env: dict[str, str]) -> None:
-        stream = (root / log_name).open("w")
+        stream = (diagnostics / log_name).open("w")
         streams.append(stream)
         processes.append(
             subprocess.Popen(
@@ -78,7 +89,7 @@ def readiness_gate(python: str, tree: str, root: Path) -> dict:
             [
                 os.environ.get("ETCD_BIN", "etcd"),
                 "--data-dir",
-                str(root / "etcd"),
+                str(runtime_root / "etcd"),
                 "--listen-client-urls",
                 "http://127.0.0.1:23790",
                 "--advertise-client-urls",
@@ -100,7 +111,7 @@ def readiness_gate(python: str, tree: str, root: Path) -> dict:
                 "-p",
                 "42220",
                 "-sd",
-                str(root / "nats"),
+                str(runtime_root / "nats"),
             ],
             "nats.log",
             base_env,
@@ -113,7 +124,7 @@ def readiness_gate(python: str, tree: str, root: Path) -> dict:
             [
                 python,
                 str(worker),
-                str(root / "count.txt"),
+                str(runtime_root / "count.txt"),
                 "cpu",
                 "preflight.counter.generate",
                 "--discovery-backend",
@@ -173,14 +184,15 @@ def main() -> int:
         help="retain bounded preflight logs and RCA in this private directory",
     )
     args = parser.parse_args()
-    managed_root = args.output_dir is None
-    root = (
-        Path(tempfile.mkdtemp(prefix="dynamo-readiness-"))
-        if managed_root
-        else args.output_dir
-    )
-    root.mkdir(parents=True, exist_ok=True)
-    root.chmod(0o700)
+    diagnostics = args.output_dir
+    if diagnostics is not None:
+        if diagnostics.exists() and any(diagnostics.iterdir()):
+            raise FileExistsError(f"preflight output directory is not empty: {diagnostics}")
+        diagnostics.mkdir(parents=True, exist_ok=True)
+        diagnostics.chmod(0o700)
+    runtime_root = Path(tempfile.mkdtemp(prefix="dynamo-readiness-"))
+    runtime_root.chmod(0o700)
+    log_root = diagnostics or runtime_root
     python = os.environ["DYNAMO_PYTHON"]
     tree = os.environ["DYNAMO_TREE"]
     try:
@@ -223,16 +235,18 @@ def main() -> int:
             "dynamo_commit": commit,
             "source_binding": binding,
             "native_runtime": report["packages"]["ai-dynamo-runtime"],
-            "readiness": readiness_gate(python, tree, root),
+            "readiness": readiness_gate(python, tree, runtime_root, log_root),
         }
-        if not managed_root:
-            (root / "report.json").write_text(
+        if diagnostics is not None:
+            bound_logs(diagnostics)
+            (diagnostics / "report.json").write_text(
                 json.dumps(result, indent=2, sort_keys=True) + "\n"
             )
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
     except Exception as error:
-        if not managed_root:
+        if diagnostics is not None:
+            bound_logs(diagnostics)
             rca = {
                 "schema_version": 1,
                 "status": "failed",
@@ -240,16 +254,15 @@ def main() -> int:
                 "error": str(error),
                 "logs": {
                     path.name: path.read_text(errors="replace").splitlines()[-100:]
-                    for path in sorted(root.glob("*.log"))
+                    for path in sorted(diagnostics.glob("*.log"))
                 },
             }
-            (root / "rca.json").write_text(
+            (diagnostics / "rca.json").write_text(
                 json.dumps(rca, indent=2, sort_keys=True) + "\n"
             )
         raise
     finally:
-        if managed_root:
-            shutil.rmtree(root, ignore_errors=True)
+        shutil.rmtree(runtime_root, ignore_errors=True)
 
 
 if __name__ == "__main__":
