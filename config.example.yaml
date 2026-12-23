@@ -31,6 +31,9 @@ worker_identity:
 
 isolation:
   requests_per_frontend: 20
+  # Release only when the candidate's own request counter accounts for every
+  # pinned request. Missing metrics produce a no-verdict outcome.
+  require_server_counter: true
 
 background_traffic:
   interval_seconds: 0.1
@@ -39,8 +42,8 @@ release:
   timeout_seconds: 30
   poll_interval_seconds: 0.25
 
-# Keep all generated run bundles under one relative directory.
-artifacts_dir: artifacts
+# Keep all generated run bundles under ROLLOUT_ROOT (default: .rollout).
+artifacts_dir: ${ROLLOUT_ROOT}/runs
 
 traffic_probe:
   endpoint: /v1/chat/completions

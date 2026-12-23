@@ -2,8 +2,17 @@
 set -euo pipefail
 
 config_path="${1:-config.yaml}"
-venv_path="${ROLLOUT_POC_VENV:-.venv}"
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+rollout_root="${ROLLOUT_ROOT:-.rollout}"
+
+if [[ "${rollout_root}" != /* ]]; then
+  rollout_root="${script_dir}/${rollout_root}"
+fi
+venv_path="${rollout_root}/env"
+
+# shellcheck source=runtime-env.sh
+source "${script_dir}/runtime-env.sh"
+configure_rollout_environment "${rollout_root}"
 
 cd "${script_dir}"
 

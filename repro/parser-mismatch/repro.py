@@ -14,7 +14,8 @@ Environment:
   DYNAMO_PYTHON  python of a venv with ai-dynamo + vLLM installed (required)
   ETCD_BIN, NATS_BIN  etcd and nats-server binaries (default: on PATH)
   MODEL          default Qwen/Qwen3-0.6B
-  OUT            output directory (default ./out)
+  ROLLOUT_ROOT   repo-managed run state (default: <repo>/.rollout)
+  OUT            output directory (default: ROLLOUT_ROOT/repro/parser-mismatch)
 """
 import json
 import re
@@ -32,14 +33,50 @@ PY = os.environ["DYNAMO_PYTHON"]
 ETCD = os.environ.get("ETCD_BIN", "etcd")
 NATS = os.environ.get("NATS_BIN", "nats-server")
 MODEL = os.environ.get("MODEL", "Qwen/Qwen3-0.6B")
-OUT = Path(os.environ.get("OUT", "out"))
+REPO = Path(__file__).resolve().parents[2]
+ROLLOUT_ROOT = Path(os.environ.get("ROLLOUT_ROOT", str(REPO / ".rollout")))
+if not ROLLOUT_ROOT.is_absolute():
+    ROLLOUT_ROOT = REPO / ROLLOUT_ROOT
+ROLLOUT_ROOT = ROLLOUT_ROOT.resolve()
+OUT = Path(os.environ.get("OUT", str(ROLLOUT_ROOT / "repro" / "parser-mismatch"))).resolve()
+try:
+    OUT.relative_to(ROLLOUT_ROOT)
+except ValueError:
+    sys.exit(f"OUT must be inside ROLLOUT_ROOT ({ROLLOUT_ROOT})")
+CACHE = ROLLOUT_ROOT / "cache"
+RUNTIME_ENV = {
+    "ROLLOUT_ROOT": str(ROLLOUT_ROOT),
+    "PYTHONPYCACHEPREFIX": str(CACHE / "python"),
+    "PIP_CACHE_DIR": os.environ.get("PIP_CACHE_DIR") or str(CACHE / "pip"),
+    "UV_CACHE_DIR": os.environ.get("UV_CACHE_DIR") or str(CACHE / "uv"),
+    "XDG_CACHE_HOME": os.environ.get("XDG_CACHE_HOME") or str(CACHE / "xdg"),
+    "HF_HOME": os.environ.get("HF_HOME") or str(CACHE / "huggingface"),
+    "TORCH_HOME": os.environ.get("TORCH_HOME") or str(CACHE / "torch"),
+    "TRITON_CACHE_DIR": os.environ.get("TRITON_CACHE_DIR")
+    or str(CACHE / "triton"),
+    "CUDA_CACHE_PATH": os.environ.get("CUDA_CACHE_PATH")
+    or str(CACHE / "cuda"),
+    "VLLM_CACHE_ROOT": os.environ.get("VLLM_CACHE_ROOT")
+    or str(CACHE / "vllm"),
+    "TMPDIR": str(ROLLOUT_ROOT / "tmp"),
+    "TMP": str(ROLLOUT_ROOT / "tmp"),
+    "TEMP": str(ROLLOUT_ROOT / "tmp"),
+}
+for runtime_path in set(RUNTIME_ENV.values()):
+    Path(runtime_path).mkdir(parents=True, exist_ok=True)
+os.environ.update(RUNTIME_ENV)
+sys.pycache_prefix = RUNTIME_ENV["PYTHONPYCACHEPREFIX"]
 A, B = 8100, 8101
-ENV = {**os.environ, "ETCD_ENDPOINTS": "http://127.0.0.1:23790", "NATS_SERVER": "nats://127.0.0.1:42220"}
+ENV = {**os.environ, **RUNTIME_ENV, "ETCD_ENDPOINTS": "http://127.0.0.1:23790", "NATS_SERVER": "nats://127.0.0.1:42220"}
 ENV.pop("VIRTUAL_ENV", None)
 procs: dict[str, subprocess.Popen] = {}
 TOOLS = [{"type": "function", "function": {
     "name": "get_weather", "description": "Get the weather for a city",
     "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+
+
+def interrupted(signum, _frame):
+    raise KeyboardInterrupt(f"received signal {signum}")
 
 
 def start(name, argv, **extra):
@@ -112,6 +149,8 @@ def main():
     if OUT.exists() and any(OUT.iterdir()):
         sys.exit(f"{OUT} is not empty; set OUT to a new directory or empty it yourself")
     OUT.mkdir(parents=True, exist_ok=True)
+    for handled_signal in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(handled_signal, interrupted)
     result = {"model": MODEL}
     try:
         start("etcd", [ETCD, "--data-dir", str(OUT / "etcd"), "--listen-client-urls", "http://127.0.0.1:23790",

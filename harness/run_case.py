@@ -16,6 +16,7 @@ Environment:
   DYNAMO_TREE    Dynamo checkout that venv was built from, for the commit SHA
   ETCD_BIN, NATS_BIN  etcd and nats-server binaries (default: on PATH)
   VALIDATOR_PYTHON    python with requirements.txt installed (default: this one)
+  ROLLOUT_ROOT        repo-managed run state (default: <repo>/.rollout)
 """
 import argparse
 import json
@@ -28,6 +29,7 @@ import sys
 import threading
 import time
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 
 import httpx
@@ -39,6 +41,67 @@ INCUMBENT_SYS, CANDIDATE_SYS = 9101, 9102
 GOOD_PARSER = "hermes"
 
 procs: list[tuple[str, subprocess.Popen]] = []
+ARTIFACTS_TEMPLATE_LINE = "artifacts_dir: ${ROLLOUT_ROOT}/runs"
+
+
+class HarnessInterrupted(Exception):
+    pass
+
+
+def interrupt_handler(signum, _frame) -> None:
+    raise HarnessInterrupted(f"received signal {signum}")
+
+
+def runtime_environment(
+    root: Path,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    source = os.environ if environ is None else environ
+    cache = root / "cache"
+    paths = {
+        "ROLLOUT_ROOT": root,
+        "PYTHONPYCACHEPREFIX": cache / "python",
+        "PIP_CACHE_DIR": Path(source.get("PIP_CACHE_DIR") or cache / "pip"),
+        "UV_CACHE_DIR": Path(source.get("UV_CACHE_DIR") or cache / "uv"),
+        "XDG_CACHE_HOME": Path(source.get("XDG_CACHE_HOME") or cache / "xdg"),
+        "HF_HOME": Path(source.get("HF_HOME") or cache / "huggingface"),
+        "TORCH_HOME": Path(source.get("TORCH_HOME") or cache / "torch"),
+        "TRITON_CACHE_DIR": Path(
+            source.get("TRITON_CACHE_DIR") or cache / "triton"
+        ),
+        "CUDA_CACHE_PATH": Path(
+            source.get("CUDA_CACHE_PATH") or cache / "cuda"
+        ),
+        "VLLM_CACHE_ROOT": Path(
+            source.get("VLLM_CACHE_ROOT") or cache / "vllm"
+        ),
+        "TMPDIR": root / "tmp",
+        "TMP": root / "tmp",
+        "TEMP": root / "tmp",
+    }
+    for path in set(paths.values()):
+        Path(path).mkdir(parents=True, exist_ok=True)
+    return {name: str(path) for name, path in paths.items()}
+
+
+def render_case_config(template: str, artifacts: Path) -> str:
+    if template.count(ARTIFACTS_TEMPLATE_LINE) != 1:
+        raise ValueError(
+            "validator config must contain exactly one canonical artifacts_dir line"
+        )
+    replacement = f"artifacts_dir: {json.dumps(str(artifacts))}"
+    return template.replace(ARTIFACTS_TEMPLATE_LINE, replacement)
+
+
+def record_validator_result(summary: dict, artifacts: Path) -> None:
+    result_files = list(artifacts.glob("*/result.json"))
+    if len(result_files) != 1:
+        raise RuntimeError(
+            f"expected one validator result under {artifacts}, found {len(result_files)}"
+        )
+    result = json.loads(result_files[0].read_text())
+    summary["validator_outcome"] = result.get("outcome")
+    summary["release_state"] = result.get("release", {}).get("state")
 
 
 def log(msg: str) -> None:
@@ -185,9 +248,16 @@ def main() -> int:
                     help="validator config template")
     ap.add_argument("--hardware", default="unspecified",
                     help="free-text label recorded in the run metadata; keep it generic")
-    ap.add_argument("--out", default=str(REPO / "results"))
+    ap.add_argument("--out", help="case root (default: ROLLOUT_ROOT/runs)")
     args = ap.parse_args()
 
+    configured_root = Path(os.environ.get("ROLLOUT_ROOT", str(REPO / ".rollout")))
+    if not configured_root.is_absolute():
+        configured_root = REPO / configured_root
+    rollout_root = configured_root.resolve()
+    runtime_env = runtime_environment(rollout_root)
+    os.environ.update(runtime_env)
+    sys.pycache_prefix = runtime_env["PYTHONPYCACHEPREFIX"]
     py = os.environ["DYNAMO_PYTHON"]
     validator_py = os.environ.get("VALIDATOR_PYTHON", sys.executable)
     commit = git_head(os.environ.get("DYNAMO_TREE"))
@@ -195,7 +265,11 @@ def main() -> int:
         sys.exit("DYNAMO_TREE must point at the Dynamo checkout DYNAMO_PYTHON was built from")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.case):
         sys.exit("--case must be a single name of letters, digits, '.', '_' or '-'")
-    root = Path(args.out).resolve()
+    root = Path(args.out).resolve() if args.out else rollout_root / "runs"
+    try:
+        root.relative_to(rollout_root)
+    except ValueError:
+        sys.exit(f"--out must be inside ROLLOUT_ROOT ({rollout_root})")
     out = root / args.case
     if out.parent != root:
         sys.exit(f"--case must name a directory directly under {root}")
@@ -211,13 +285,15 @@ def main() -> int:
                      "poc_commit": git_head(str(REPO)),
                      "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
 
-    base_env = {**os.environ,
+    base_env = {**os.environ, **runtime_env,
                 "ETCD_ENDPOINTS": f"http://127.0.0.1:{ETCD_PORT}",
                 "NATS_SERVER": f"nats://127.0.0.1:{NATS_PORT}",
                 "DYN_DISCOVERY_BACKEND": "etcd",
                 "DYN_LOG": "info"}
     base_env.pop("VIRTUAL_ENV", None)
     probe = None
+    for handled_signal in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(handled_signal, interrupt_handler)
     try:
         start("etcd", [os.environ.get("ETCD_BIN", "etcd"), "--data-dir", str(out / "etcd-data"),
                        "--listen-client-urls", f"http://127.0.0.1:{ETCD_PORT}",
@@ -280,10 +356,8 @@ def main() -> int:
         snapshot_metrics(out, "held")
 
         cfg = out / "config.yaml"
-        # artifacts_dir must be relative to the repo; move the bundle afterwards.
-        art = f"artifacts-{args.case}"
-        cfg.write_text(Path(args.config).read_text().replace(
-            "artifacts_dir: artifacts", f"artifacts_dir: {art}"))
+        artifacts = out / "validator-artifacts"
+        cfg.write_text(render_case_config(Path(args.config).read_text(), artifacts))
         env = {**base_env,
                "FRONTEND_0_URL": f"http://127.0.0.1:{FRONTENDS[0][1]}",
                "FRONTEND_1_URL": f"http://127.0.0.1:{FRONTENDS[1][1]}",
@@ -299,8 +373,8 @@ def main() -> int:
         (out / "validator.stderr.txt").write_text(v.stderr)
         summary["validator_exit"] = v.returncode
         summary["validator_seconds"] = round(time.time() - t0, 1)
-        if (REPO / art).exists():
-            shutil.move(str(REPO / art), str(out / "validator-artifacts"))
+        if v.returncode != 2 or artifacts.exists():
+            record_validator_result(summary, artifacts)
         summary["candidate_health_after"] = httpx.get(f"{admin}/health", timeout=5).json()
         log(f"validator exit {v.returncode}")
 
@@ -311,7 +385,7 @@ def main() -> int:
         summary["probe_error_count"] = len(probe.errors)
         summary["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         return 0
-    except Exception as e:  # noqa: BLE001
+    except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001
         summary["harness_error"] = repr(e)
         log(f"harness error: {e!r}")
         return 3

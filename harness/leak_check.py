@@ -28,11 +28,24 @@ def generate_requests(metrics: Path) -> int | None:
     return int(sum(found)) if found else None
 
 
+def released_status(release_state: str | None, released_at: float | None) -> bool | None:
+    if release_state == "release_state_unknown":
+        return None
+    if release_state is None:
+        return released_at is not None
+    return release_state in {"released_observation_incomplete", "released_observed"}
+
+
 def main(out: Path) -> dict:
     s = json.loads((out / "summary.json").read_text())
     cand = s.get("candidate_worker_id")
     released_at = None
     counted = None
+    release_state = None
+    result_files = list((out / "validator-artifacts").glob("*/result.json"))
+    if len(result_files) == 1:
+        result = json.loads(result_files[0].read_text())
+        release_state = result.get("release", {}).get("state")
     events = out / "validator.stdout.jsonl"
     if events.exists():
         for line in events.read_text().splitlines():
@@ -57,7 +70,8 @@ def main(out: Path) -> dict:
     return {
         "case": s["case"],
         "validator_exit": s.get("validator_exit"),
-        "released": released_at is not None,
+        "release_state": release_state,
+        "released": released_status(release_state, released_at),
         "server_candidate_requests_while_held": generate_requests(out / "metrics-held-candidate.txt"),
         "server_validator_count": counted,
         "probe_before_release": before,

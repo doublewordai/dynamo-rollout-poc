@@ -51,11 +51,12 @@ export ROUTING_MODE=kv  # or round-robin
 Every request asks Dynamo to return `nvext.worker_id`, and the validator checks
 `nvext.worker_id.decode_worker_id` against the candidate.
 
-Each invocation creates one self-contained directory under `artifacts/`, named
+Each invocation creates one self-contained directory under
+`${ROLLOUT_ROOT:-.rollout}/runs/`, named
 with its UTC start time, routing mode and run ID:
 
 ```text
-artifacts/<timestamp>-<routing-mode>-<run-id>/
+.rollout/runs/<timestamp>-<routing-mode>-<run-id>/
 ├── manifest.json
 ├── result.json
 ├── validator.jsonl
@@ -64,10 +65,10 @@ artifacts/<timestamp>-<routing-mode>-<run-id>/
 ```
 
 `validator.jsonl` receives structured events as the run proceeds. `result.json`
-contains the final outcome, events and worker counts. `manifest.json` contains
-the reproducibility metadata. Put sanitized frontend and worker logs in
-`external/`. Raw `config.yaml` is deliberately not copied because it may contain
-private addresses or credentials.
+contains the final outcome, release state, events and worker counts.
+`manifest.json` contains the reproducibility metadata. Put sanitized frontend
+and worker logs in `external/`. Raw `config.yaml` is deliberately not copied
+because it may contain private addresses or credentials.
 
 ## Tests
 
@@ -100,11 +101,9 @@ For every case:
 Do not reuse a released candidate for a rejection case. Each candidate process
 must start with a new worker identity and a fresh startup hold.
 
-Candidate-local tool and reasoning parser settings are not a valid negative case
-for this shared-frontend experiment. Parsing is frontend-owned, and a frontend
-that already loaded the incumbent's model card may never exercise the candidate's
-parser setting. The tool-call check covers behavior exposed by each frontend,
-not the candidate's local parser configuration.
+Do not use candidate-local parser settings as a negative case. They are
+frontend-owned; the limitation and its reproducer live in
+[`repro/parser-mismatch/`](../repro/parser-mismatch/).
 
 ## Acceptance criteria
 
@@ -133,10 +132,39 @@ exception as a failed experiment, not as evidence of acceptance or rejection.
 
 The process exit codes preserve that distinction:
 
-- `0`: candidate accepted and released;
-- `1`: candidate conclusively rejected and left held;
+- `0`: `released_confirmed`;
+- `1`: `held_rejected`;
 - `2`: configuration or artifact setup failed; and
-- `3`: experiment failed without a trustworthy admission verdict.
+- `3`: `held_no_verdict` or `released_unconfirmed`.
+
+The top-level `outcome` is the operational verdict:
+
+- `held_rejected`: checks conclusively rejected the candidate before release;
+- `held_no_verdict`: validation stopped before release without a conclusive
+  rejection;
+- `released_confirmed`: release was acknowledged and observed through both
+  frontends;
+- `released_unconfirmed`: release was attempted, but acknowledgement or
+  frontend observation was incomplete.
+
+The `release.state` field makes exit `3` actionable:
+
+- `not_attempted`: no release request was sent;
+- `release_refused`: the readiness endpoint returned the documented,
+  non-applying `409` for a worker-ID mismatch. The candidate was not released;
+- `release_state_unknown`: a release request was sent, but no trustworthy
+  acknowledgement was received. Do not assume the candidate is held and do not
+  retry automatically;
+- `released_observation_incomplete`: the worker acknowledged release, but one or
+  more frontends had not routed an unpinned request to it when validation ended;
+- `released_observed`: the worker acknowledged release and both frontends
+  observed it.
+
+The validator writes and flushes a conservative `released_unconfirmed`
+checkpoint before sending the release request, then replaces it after
+acknowledgement and final observation. A later run against the same worker is
+blocked when retained artifacts contain an ambiguous release. Use a fresh
+worker or reconcile the earlier run instead of retrying blindly.
 
 The built-in probes provide sampled isolation evidence. For an authoritative
 count, the validator reads `dynamo_component_requests_total` for the generate
@@ -150,11 +178,12 @@ it with the pinned requests whose responses named the candidate:
   unpinned requests. That is, zero unpinned requests are server-counted through
   the final pre-release snapshot. The snapshot and `POST /engine/ready` are not
   atomic, so a request arriving between them is not counted;
-- more: the validator exits `3` without releasing the candidate, because a held
-  candidate served traffic it should not have;
-- counter unavailable: the evidence stays `"authoritative": false`. Publish
-  per-worker server counters or logs in `external/` before claiming zero leaked
-  requests.
+- more: the validator records `held_no_verdict` and exits `3` without releasing
+  the candidate, because a held candidate served unexplained traffic;
+- counter unavailable with `isolation.require_server_counter: true`: the
+  validator records `held_no_verdict` and exits `3` without releasing;
+- counter unavailable with strict mode disabled: the evidence remains sampled
+  and cannot establish server-counted isolation.
 
 ## Evidence package
 
@@ -172,8 +201,8 @@ to its `external/` directory:
 - the exact reproducible commands with secrets and private addresses replaced
   by descriptive placeholders.
 
-The entire `artifacts/` tree is ignored intentionally. Review and sanitize a run
-directory before copying it into a case-specific location for publication.
+The entire `.rollout/` tree is ignored intentionally. Review and sanitize any
+evidence before adding it to version control.
 
 ## Public-repository review
 

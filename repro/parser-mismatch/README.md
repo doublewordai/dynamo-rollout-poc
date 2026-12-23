@@ -20,7 +20,8 @@ Needs one GPU with about 9 GB free, a venv with `ai-dynamo` and vLLM, and the
 ```bash
 DYNAMO_PYTHON=/path/to/venv/bin/python \
 ETCD_BIN=/path/to/etcd NATS_BIN=/path/to/nats-server \
-python3 repro.py   # needs httpx; exits 1 when the divergence reproduces
+python3 repro.py   # writes .rollout/repro/parser-mismatch
+                  # needs httpx; exits 1 when the divergence reproduces
 ```
 
 ## Steps and expected output
@@ -34,5 +35,5 @@ python3 repro.py   # needs httpx; exits 1 when the divergence reproduces
    `<tool_call>…</tool_call>` as plain content. A still returns `tool_calls`.
 
 The frontends' `Selected model parser route` log lines show `hermes` on A and
-`pythonic` on B. `out/result.json` has the full result and `out/*.log` the
-process logs.
+`pythonic` on B. `.rollout/repro/parser-mismatch/result.json` has the full
+result; the adjacent `*.log` files contain the process logs.

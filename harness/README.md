@@ -30,7 +30,7 @@ ID, writes a validator config from `config.example.yaml`, and runs
 export DYNAMO_PYTHON=/path/to/dynamo-venv/bin/python
 export DYNAMO_TREE=/path/to/dynamo-checkout       # records the commit SHA
 export ETCD_BIN=/path/to/etcd NATS_BIN=/path/to/nats-server
-export VALIDATOR_PYTHON=.venv/bin/python           # has requirements.txt
+export VALIDATOR_PYTHON=.rollout/env/bin/python    # created by ./run-tests.sh
 
 # Healthy candidate: expect release.
 python3 harness/run_case.py --mode kv --case kv-good
@@ -43,7 +43,7 @@ python3 harness/run_case.py --mode kv --case kv-enginefault \
 python3 harness/run_case.py --mode round-robin --case rr-wrongweights \
   --candidate-weights /path/to/Qwen3-0.6B-Base
 
-python3 harness/summarise.py results
+python3 harness/summarise.py  # writes .rollout/runs/aggregate.md
 ```
 
 `run_case.py` needs only `httpx` and runs with any Python that has it. It
@@ -54,9 +54,10 @@ No container image runs here, so the run metadata records
 
 ## Evidence
 
-Each case writes `results/<case>/`:
+Each case writes `.rollout/runs/<case>/` by default:
 
-- `summary.json`: worker IDs, validator exit code, health before and after;
+- `summary.json`: worker IDs, validator outcome and release state, exit code,
+  and health before and after;
 - `*.log`: every process's log;
 - `metrics-<phase>-<process>.txt`: `/metrics` from both frontends and both
   workers before the candidate starts, while it is held, and at the end;
@@ -64,28 +65,20 @@ Each case writes `results/<case>/`:
 - `validator.stdout.jsonl` and `validator-artifacts/`: the validator's events
   and evidence bundle.
 
-`leak_check.py <case dir>` gives two independent leak counts:
+`leak_check.py <case dir>` reports the authoritative candidate server counter
+and the sampled probe count before and after release. Counter interpretation and
+its non-atomic boundary with release are defined once in
+[`deploy/README.md`](../deploy/README.md#acceptance-criteria).
 
-- **Server:** the candidate's own `dynamo_component_requests_total` for the
-  generate endpoint. It covers every request the worker handled, so it is
-  authoritative. The harness reads it after the probe has run against the held
-  candidate for 10 seconds, and the validator reads it again just before
-  release. The count is complete through that last snapshot; reading it and
-  `POST /engine/ready` are not atomic.
-- **Probe:** the harness's probe requests served by the candidate, split at the
-  validator's `candidate_released` event. This is a sample.
+## Repository hygiene
 
-## Publishing results
-
-`results/` is git-ignored. The raw logs, `/metrics` snapshots and
+`.rollout/` is git-ignored. The raw logs, `/metrics` snapshots and
 `summary.json` can contain local paths, private addresses and host details, so
-do not commit them. Publish aggregate tables, such as `summarise.py` output,
-and public code identifiers only.
+do not commit them. Add only reviewed aggregate tables, such as `summarise.py`
+output, and public code identifiers to version control.
 
 ## Limits
 
-- The incumbent always uses the `hermes` tool-call parser. Changing the
-  candidate's parser with `--candidate-parser` is not a valid rejection case;
-  see the parser limitation in the top-level README and
-  `repro/parser-mismatch/`.
+- Candidate-local parser mismatch is not a valid rejection case; see the
+  dedicated [`repro/parser-mismatch/`](../repro/parser-mismatch/).
 - Ports are fixed, so run one case at a time.

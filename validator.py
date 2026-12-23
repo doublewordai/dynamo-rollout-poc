@@ -14,7 +14,7 @@ import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 import yaml
@@ -28,6 +28,12 @@ class ExperimentFailure(Exception):
     """The harness cannot make a trustworthy admission decision."""
 
 
+class IsolationFailure(ExperimentFailure):
+    def __init__(self, message: str, evidence: dict[str, Any]):
+        super().__init__(message)
+        self.evidence = evidence
+
+
 EVENTS: list[dict[str, Any]] = []
 # Pinned requests whose response named the candidate as the serving worker.
 PINNED_SERVED = 0
@@ -37,6 +43,31 @@ GENERATE_REQUESTS = re.compile(
 EVENT_LOG_PATH: Path | None = None
 EVENT_LOCK = threading.Lock()
 WorkerCounts = dict[str, Counter[str]]
+REPO = Path(__file__).resolve().parent
+
+
+def rollout_root() -> Path:
+    root = Path(os.environ.get("ROLLOUT_ROOT", ".rollout"))
+    if not root.is_absolute():
+        root = REPO / root
+    return root.resolve()
+
+
+def artifact_root(value: str) -> Path:
+    path = Path(value)
+    if not path.is_absolute():
+        path = REPO / path
+    path = path.resolve()
+    root = rollout_root()
+    try:
+        path.relative_to(root)
+    except ValueError as error:
+        raise ValidationFailure(
+            f"artifacts_dir must be inside ROLLOUT_ROOT ({root})"
+        ) from error
+    if path == root:
+        raise ValidationFailure("artifacts_dir must be below ROLLOUT_ROOT")
+    return path
 
 
 def utc_now() -> str:
@@ -156,6 +187,10 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ValidationFailure(
             "isolation.requests_per_frontend must be a positive integer"
         )
+    if not isinstance(isolation.get("require_server_counter"), bool):
+        raise ValidationFailure(
+            "isolation.require_server_counter must be true or false"
+        )
 
     background = require_mapping(
         config.get("background_traffic"), "background_traffic"
@@ -172,15 +207,8 @@ def validate_config(config: dict[str, Any]) -> None:
         "release.poll_interval_seconds",
     )
 
-    artifacts_dir = Path(require_string(config.get("artifacts_dir"), "artifacts_dir"))
-    if (
-        artifacts_dir.is_absolute()
-        or artifacts_dir == Path(".")
-        or ".." in artifacts_dir.parts
-    ):
-        raise ValidationFailure(
-            "artifacts_dir must be a relative directory without '..'"
-        )
+    artifacts_dir = require_string(config.get("artifacts_dir"), "artifacts_dir")
+    config["artifacts_dir"] = str(artifact_root(artifacts_dir))
     validate_request_spec(config.get("traffic_probe"), "traffic_probe")
 
     checks = config.get("checks")
@@ -690,7 +718,14 @@ def count_isolation(
     """
     served = candidate_generate_requests(client, config)
     if served is None:
-        return {"method": "sampled_client_probes", "authoritative": False}
+        evidence = {"method": "sampled_client_probes", "authoritative": False}
+        if config["isolation"]["require_server_counter"]:
+            emit("error", "isolation_counter_unavailable", **evidence)
+            raise IsolationFailure(
+                "candidate generate-request counter is required but unavailable",
+                evidence,
+            )
+        return evidence
     evidence = {
         "method": "candidate_request_counter",
         "authoritative": True,
@@ -702,9 +737,10 @@ def count_isolation(
     }
     if served != PINNED_SERVED:
         emit("error", "isolation_counted", **evidence)
-        raise ExperimentFailure(
+        raise IsolationFailure(
             f"held candidate handled {served} generate requests, but the "
-            f"validator's pinned requests account for {PINNED_SERVED}"
+            f"validator's pinned requests account for {PINNED_SERVED}",
+            evidence,
         )
     emit("info", "isolation_counted", **evidence)
     return evidence
@@ -713,11 +749,51 @@ def count_isolation(
 def release_candidate(
     client: httpx.Client,
     config: dict[str, Any],
+    release: dict[str, Any] | None = None,
+    checkpoint: Callable[[], None] | None = None,
 ) -> float:
+    if release is None:
+        release = new_release_evidence(config)
     url = config["candidate"]["admin_url"].rstrip("/") + "/engine/ready"
     candidate = worker_id(config["candidate"]["worker_id"])
     started = time.monotonic()
+    release.update(
+        attempted=True,
+        state="release_state_unknown",
+        request_started_at=utc_now(),
+    )
+    emit("info", "release_attempted", worker_id=str(candidate))
+    if checkpoint is not None:
+        checkpoint()
     response = client.post(url, json={"worker_id": candidate})
+    release["response_status"] = response.status_code
+    if response.status_code == 409:
+        try:
+            refusal = response.json()
+        except (json.JSONDecodeError, ValueError):
+            refusal = {}
+        actual_worker = refusal.get("worker_id")
+        # Dynamo's wrong-worker contract is a non-applying 409 that names the
+        # actual worker. No other 4xx response is assumed to be non-applying.
+        if actual_worker is not None and str(actual_worker) != str(candidate):
+            release.update(
+                state="release_refused",
+                refused_at=utc_now(),
+                refused_worker_id=str(actual_worker),
+            )
+            emit(
+                "error",
+                "release_refused",
+                requested_worker_id=str(candidate),
+                actual_worker_id=str(actual_worker),
+                response_status=response.status_code,
+            )
+            if checkpoint is not None:
+                checkpoint()
+            raise ValidationFailure(
+                f"release refused for worker {candidate}: endpoint names "
+                f"worker {actual_worker}"
+            )
     if response.status_code != 200:
         raise ValidationFailure(
             f"release returned {response.status_code}: {response.text[:500]}"
@@ -730,12 +806,20 @@ def release_candidate(
         raise ValidationFailure(f"release response names another worker: {payload}")
     if payload.get("ready") is not True:
         raise ValidationFailure(f"release did not report ready=true: {payload}")
+    release.update(
+        state="released_observation_incomplete",
+        acknowledged_at=utc_now(),
+        acknowledged_worker_id=str(payload["worker_id"]),
+        ready=True,
+    )
     emit(
         "info",
         "candidate_released",
         worker_id=str(candidate),
         request_elapsed_ms=round((time.monotonic() - started) * 1000, 2),
     )
+    if checkpoint is not None:
+        checkpoint()
     return started
 
 
@@ -743,7 +827,11 @@ def wait_for_release(
     client: httpx.Client,
     config: dict[str, Any],
     release_started: float,
+    release: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, int]]:
+    if release is None:
+        release = new_release_evidence(config)
+        release.update(attempted=True, state="released_observation_incomplete")
     candidate = str(config["candidate"]["worker_id"])
     timeout = config["release"]["timeout_seconds"]
     interval = config["release"]["poll_interval_seconds"]
@@ -755,6 +843,7 @@ def wait_for_release(
     while pending and time.monotonic() < deadline:
         for name, frontend in list(pending.items()):
             attempts[name] += 1
+            release["frontends"][name]["attempts"] = attempts[name]
             result = send_request(
                 client,
                 config,
@@ -766,27 +855,90 @@ def wait_for_release(
             if result["status"] == 200 and result["worker"] is not None:
                 counts[name][result["worker"]] += 1
             if result["status"] == 200 and result["worker"] == candidate:
+                elapsed_ms = round(
+                    (time.monotonic() - release_started) * 1000,
+                    2,
+                )
+                release["frontends"][name].update(
+                    observed=True,
+                    observed_at=utc_now(),
+                    elapsed_ms=elapsed_ms,
+                )
                 emit(
                     "info",
                     "release_observed",
                     frontend=name,
                     worker_id=candidate,
                     attempts=attempts[name],
-                    elapsed_ms=round(
-                        (time.monotonic() - release_started) * 1000,
-                        2,
-                    ),
+                    elapsed_ms=elapsed_ms,
                 )
                 del pending[name]
         if pending:
             time.sleep(interval)
 
     if pending:
+        release["pending_frontends"] = sorted(pending)
+        emit(
+            "error",
+            "release_observation_incomplete",
+            worker_id=candidate,
+            pending_frontends=release["pending_frontends"],
+        )
         raise ValidationFailure(
             f"candidate {candidate} did not receive unpinned traffic through "
             f"{', '.join(sorted(pending))} within {timeout}s"
         )
+    release.update(
+        state="released_observed",
+        observed_at=utc_now(),
+        pending_frontends=[],
+    )
     return plain_worker_counts(counts)
+
+
+def new_release_evidence(config: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "attempted": False,
+        "state": "not_attempted",
+        "worker_id": str(config["candidate"]["worker_id"]),
+        "frontends": {
+            frontend["name"]: {"observed": False, "attempts": 0}
+            for frontend in config["frontends"]
+        },
+    }
+
+
+def failure_outcome(release: dict[str, Any]) -> str:
+    if release["state"] in {"not_attempted", "release_refused"}:
+        return "held_no_verdict"
+    return "released_unconfirmed"
+
+
+def prior_ambiguous_release(
+    config: dict[str, Any], current_artifact: Path
+) -> dict[str, str] | None:
+    candidate = str(config["candidate"]["worker_id"])
+    root = rollout_root() / "runs"
+    for result_path in sorted(root.rglob("result.json")):
+        if result_path.parent == current_artifact:
+            continue
+        try:
+            result = json.loads(result_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        release = result.get("release", {})
+        if str(release.get("worker_id")) != candidate:
+            continue
+        if release.get("state") not in {
+            "release_state_unknown",
+            "released_observation_incomplete",
+        }:
+            continue
+        return {
+            "run_id": str(result.get("run_id", "unknown")),
+            "state": str(release["state"]),
+        }
+    return None
 
 
 def git_revision() -> str | None:
@@ -821,8 +973,16 @@ def manifest(
 
 def write_json_atomic(path: Path, value: dict[str, Any]) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+    with temporary.open("w") as stream:
+        stream.write(json.dumps(value, indent=2, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
     temporary.replace(path)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def create_artifact_bundle(
@@ -860,7 +1020,7 @@ def write_results(
     write_json_atomic(
         artifact_path / "result.json",
         {
-            "schema_version": 1,
+            "schema_version": 2,
             "run_id": run_id,
             "outcome": outcome,
             "manifest": run_manifest,
@@ -906,8 +1066,32 @@ def main() -> int:
         "method": "sampled_client_probes",
         "authoritative": False,
     }
+    release = new_release_evidence(config)
+
+    def checkpoint_release() -> None:
+        write_results(
+            artifact_path,
+            run_manifest,
+            run_id,
+            failure_outcome(release),
+            isolation_evidence=isolation_evidence,
+            worker_counts=plain_worker_counts(counts),
+            background_worker_counts=background_counts,
+            release=release,
+        )
 
     try:
+        prior = prior_ambiguous_release(config, artifact_path)
+        if prior is not None:
+            release.update(
+                state=prior["state"],
+                prior_run_id=prior["run_id"],
+                rerun_blocked=True,
+            )
+            raise ExperimentFailure(
+                "candidate has an ambiguous prior release; use a fresh worker "
+                "or reconcile that run before retrying"
+            )
         with httpx.Client(timeout=timeout) as client:
             run_isolation(client, config, counts)
 
@@ -933,19 +1117,26 @@ def main() -> int:
                     artifact_path,
                     run_manifest,
                     run_id,
-                    "rejected",
+                    "held_rejected",
                     failures=failures,
                     isolation_evidence=isolation_evidence,
                     worker_counts=plain_worker_counts(counts),
                     background_worker_counts=background_counts,
+                    release=release,
                 )
                 return 1
 
-            release_started = release_candidate(client, config)
+            release_started = release_candidate(
+                client,
+                config,
+                release,
+                checkpoint_release,
+            )
             post_release_counts = wait_for_release(
                 client,
                 config,
                 release_started,
+                release,
             )
 
         emit(
@@ -958,31 +1149,37 @@ def main() -> int:
             artifact_path,
             run_manifest,
             run_id,
-            "accepted",
+            "released_confirmed",
             isolation_evidence=isolation_evidence,
             worker_counts=plain_worker_counts(counts),
             background_worker_counts=background_counts,
             post_release_worker_counts=post_release_counts,
+            release=release,
         )
         return 0
 
     except (httpx.HTTPError, ValidationFailure, ExperimentFailure) as error:
+        if isinstance(error, IsolationFailure):
+            isolation_evidence = error.evidence
         emit(
             "error",
             "validation_failed",
             worker_id=str(config["candidate"]["worker_id"]),
             reason=str(error),
+            release_state=release["state"],
             worker_counts=plain_worker_counts(counts),
         )
+        outcome = failure_outcome(release)
         write_results(
             artifact_path,
             run_manifest,
             run_id,
-            "failed",
+            outcome,
             reason=str(error),
             isolation_evidence=isolation_evidence,
             worker_counts=plain_worker_counts(counts),
             background_worker_counts=background_counts,
+            release=release,
         )
         return 3
     except Exception as error:
@@ -992,17 +1189,20 @@ def main() -> int:
             worker_id=str(config["candidate"]["worker_id"]),
             error_type=type(error).__name__,
             reason=str(error),
+            release_state=release["state"],
         )
+        outcome = failure_outcome(release)
         write_results(
             artifact_path,
             run_manifest,
             run_id,
-            "failed",
+            outcome,
             reason=str(error),
             error_type=type(error).__name__,
             isolation_evidence=isolation_evidence,
             worker_counts=plain_worker_counts(counts),
             background_worker_counts=background_counts,
+            release=release,
         )
         return 3
 
