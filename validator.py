@@ -767,6 +767,33 @@ def release_candidate(
         checkpoint()
     response = client.post(url, json={"worker_id": candidate})
     release["response_status"] = response.status_code
+    if response.status_code == 409:
+        try:
+            refusal = response.json()
+        except (json.JSONDecodeError, ValueError):
+            refusal = {}
+        actual_worker = refusal.get("worker_id")
+        # Dynamo's wrong-worker contract is a non-applying 409 that names the
+        # actual worker. No other 4xx response is assumed to be non-applying.
+        if actual_worker is not None and str(actual_worker) != str(candidate):
+            release.update(
+                state="release_refused",
+                refused_at=utc_now(),
+                refused_worker_id=str(actual_worker),
+            )
+            emit(
+                "error",
+                "release_refused",
+                requested_worker_id=str(candidate),
+                actual_worker_id=str(actual_worker),
+                response_status=response.status_code,
+            )
+            if checkpoint is not None:
+                checkpoint()
+            raise ValidationFailure(
+                f"release refused for worker {candidate}: endpoint names "
+                f"worker {actual_worker}"
+            )
     if response.status_code != 200:
         raise ValidationFailure(
             f"release returned {response.status_code}: {response.text[:500]}"
@@ -882,7 +909,7 @@ def new_release_evidence(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def failure_outcome(release: dict[str, Any]) -> str:
-    if release["state"] == "not_attempted":
+    if release["state"] in {"not_attempted", "release_refused"}:
         return "held_no_verdict"
     return "released_unconfirmed"
 
@@ -1046,7 +1073,7 @@ def main() -> int:
             artifact_path,
             run_manifest,
             run_id,
-            "released_unconfirmed",
+            failure_outcome(release),
             isolation_evidence=isolation_evidence,
             worker_counts=plain_worker_counts(counts),
             background_worker_counts=background_counts,

@@ -487,6 +487,56 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(release["acknowledged_worker_id"], "42")
         self.assertTrue(release["ready"])
 
+    def test_known_wrong_worker_409_is_a_definite_refusal(self):
+        release = validator.new_release_evidence(base_config())
+        checkpoints = []
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(409, json={"worker_id": 99})
+        )
+
+        with httpx.Client(transport=transport) as client:
+            with self.assertRaisesRegex(validator.ValidationFailure, "release refused"):
+                validator.release_candidate(
+                    client,
+                    base_config(),
+                    release,
+                    lambda: checkpoints.append(dict(release)),
+                )
+
+        self.assertEqual(release["state"], "release_refused")
+        self.assertEqual(release["refused_worker_id"], "99")
+        self.assertEqual(validator.failure_outcome(release), "held_no_verdict")
+        self.assertEqual(
+            [checkpoint["state"] for checkpoint in checkpoints],
+            ["release_state_unknown", "release_refused"],
+        )
+
+    def test_undocumented_409_remains_ambiguous(self):
+        release = validator.new_release_evidence(base_config())
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(409, json={"detail": "conflict"})
+        )
+
+        with httpx.Client(transport=transport) as client:
+            with self.assertRaisesRegex(validator.ValidationFailure, "returned 409"):
+                validator.release_candidate(client, base_config(), release)
+
+        self.assertEqual(release["state"], "release_state_unknown")
+        self.assertEqual(validator.failure_outcome(release), "released_unconfirmed")
+
+    def test_other_4xx_remains_ambiguous_even_if_it_names_another_worker(self):
+        release = validator.new_release_evidence(base_config())
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(400, json={"worker_id": 99})
+        )
+
+        with httpx.Client(transport=transport) as client:
+            with self.assertRaisesRegex(validator.ValidationFailure, "returned 400"):
+                validator.release_candidate(client, base_config(), release)
+
+        self.assertEqual(release["state"], "release_state_unknown")
+        self.assertEqual(validator.failure_outcome(release), "released_unconfirmed")
+
     def test_connection_loss_before_worker_is_released_unconfirmed(self):
         release = validator.new_release_evidence(base_config())
         checkpoints = []

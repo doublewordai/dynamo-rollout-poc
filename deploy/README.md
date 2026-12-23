@@ -150,6 +150,8 @@ The top-level `outcome` is the operational verdict:
 The `release.state` field makes exit `3` actionable:
 
 - `not_attempted`: no release request was sent;
+- `release_refused`: the readiness endpoint returned the documented,
+  non-applying `409` for a worker-ID mismatch. The candidate was not released;
 - `release_state_unknown`: a release request was sent, but no trustworthy
   acknowledgement was received. Do not assume the candidate is held and do not
   retry automatically;
