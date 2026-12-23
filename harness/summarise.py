@@ -46,10 +46,9 @@ def fault(s: dict) -> str:
 
 def render(results: Path) -> str:
     rows = [
-        "| Case | Router | Fault in candidate | Outcome | Server count while held "
-        "| Unpinned before release (server) | Probe hits before release | "
-        "Probe hits after release | Client errors |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| Case | Router | Fault in candidate | Candidate requests "
+        "| Pinned accounted | Unexplained | Outcome | Client errors |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for d in sorted(p for p in results.iterdir() if (p / "summary.json").exists()):
         s = json.loads((d / "summary.json").read_text())
@@ -57,11 +56,10 @@ def render(results: Path) -> str:
         counted = lk["server_validator_count"] or {}
         rows.append(
             f"| {d.name} | {s['mode']} | {fault(s)} "
-            f"| {outcome(s)} "
-            f"| {lk['server_candidate_requests_while_held']} "
+            f"| {counted.get('candidate_generate_requests', 'n/a')} "
+            f"| {counted.get('pinned_requests_served', 'n/a')} "
             f"| {counted.get('unpinned_requests', 'n/a')} "
-            f"| {lk['probe_candidate_hits_before_release']}/{lk['probe_before_release']} "
-            f"| {lk['probe_candidate_hits_after_release']}/{lk['probe_after_release']} "
+            f"| {s.get('validator_outcome', OUTCOME.get(s.get('validator_exit'), s.get('harness_error', 'n/a')))} "
             f"| {lk['probe_errors']} |"
         )
     return "\n".join(rows) + "\n"

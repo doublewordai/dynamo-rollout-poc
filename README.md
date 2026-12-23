@@ -121,19 +121,21 @@ out of scope here, but the signals it needs are in scope.
 
 - [`deploy/README.md`](deploy/README.md) owns the validator configuration,
   admission outcomes, acceptance criteria and evidence-review policy.
-- [`harness/README.md`](harness/README.md) owns local end-to-end execution,
-  generated files and aggregate results.
+- [`harness/README.md`](harness/README.md) is the canonical operator runbook for
+  building/matching the runtime, preflight, local end-to-end execution, runtime
+  hygiene, generated files and sanitized aggregate evidence.
 - [`repro/parser-mismatch/`](repro/parser-mismatch/) owns the parser limitation
   reproducer.
 
-Repo-managed run state defaults to the disposable `.rollout/` tree through
-`ROLLOUT_ROOT`. Caller-provided model, compiler and package cache locations are
-preserved and may therefore live outside that tree. The referenced runbooks
-document managed output paths where relevant.
+PR tooling authors do not produce publishable runtime results. The operator
+builds the pinned commits, creates the unsigned build manifest, runs preflight
+and GPU cases, and reviews the sanitized evidence. Follow the canonical harness
+runbook rather than duplicating those commands here.
 
 ## Contributing
 
 Scripts and configs go in this repo through pull requests. Use
 conventional-commit titles, e.g. `feat(validator): add tool-call check`. Raw
-`.rollout/` data must not be committed; add only reviewed, sanitized aggregate
-evidence to version control.
+`.rollout/` data must not be committed. The only candidate public runtime
+artifact is the reviewed, harness-generated `evidence.json`; publication policy
+is defined in [`deploy/README.md`](deploy/README.md#public-evidence-policy).

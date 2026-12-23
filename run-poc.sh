@@ -13,6 +13,7 @@ venv_path="${rollout_root}/env"
 # shellcheck source=runtime-env.sh
 source "${script_dir}/runtime-env.sh"
 configure_rollout_environment "${rollout_root}"
+trap cleanup_rollout_environment EXIT
 
 cd "${script_dir}"
 
@@ -26,4 +27,4 @@ if [[ ! -x "${venv_path}/bin/python" ]]; then
   "${venv_path}/bin/python" -m pip install -r requirements.txt
 fi
 
-exec "${venv_path}/bin/python" validator.py --config "${config_path}"
+"${venv_path}/bin/python" validator.py --config "${config_path}"

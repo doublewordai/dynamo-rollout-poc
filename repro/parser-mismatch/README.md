@@ -13,9 +13,11 @@ and a frontend restarts.
 
 ## Run
 
-Needs one GPU with about 9 GB free, a venv with `ai-dynamo` and vLLM, and the
-`etcd` and `nats-server` binaries. The script starts and stops everything itself
-(local etcd on 23790, NATS on 42220, frontends on 8100 and 8101).
+Needs one GPU with about 9 GB free, the operator-built Dynamo environment from
+the canonical [`harness/README.md`](../../harness/README.md), and the `etcd` and
+`nats-server` binaries. The script starts and stops everything itself (local
+etcd on 23790, NATS on 42220, frontends on 8100 and 8101). This reproducer
+demonstrates the parser limitation; it does not produce rollout evidence.
 
 ```bash
 DYNAMO_PYTHON=/path/to/venv/bin/python \

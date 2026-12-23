@@ -17,17 +17,11 @@ arguments and Doubleword deployment conventions have been selected.
 
 ## Dynamo build
 
-The readiness implementation is not on Dynamo `main`. For an experimental
-etcd run, the minimum stack ends at upstream PR #19602. Its 4 Dec 2026 head was:
-
-```text
-78f8c4c65bfc92beb7506f4a9f6ffc0a1c19d455
-```
-
-This is a reproducible experimental target, not a claim of compatibility with
-current Dynamo `main`: the root PR #19598 currently conflicts with `main` and
-must be rebased by the upstream owners before merge. Do not use a floating
-branch or image tag in recorded evidence.
+The readiness implementation is not on Dynamo `main`; do not substitute a
+floating branch or image tag. The exact experimental commit, source-build
+procedure, unsigned-manifest semantics and CPU preflight live only in the
+canonical [`harness/README.md`](../harness/README.md). The experiment operator,
+not the tooling author, executes that runbook.
 
 ## Run the validator
 
@@ -90,7 +84,8 @@ Change only the routing mode or candidate fault named by the case.
 
 For every case:
 
-1. Verify the configured Dynamo commit and immutable image digest, or `source-build:<commit>` for a run from a local build.
+1. Record the configured Dynamo commit and immutable image digest, or confirm
+   that the canonical operator preflight passed for a local runtime.
 2. Start both frontends and the ready incumbent worker.
 3. Start a fresh candidate and confirm `/health` reports the startup hold.
 4. Set `ROUTING_MODE` and the other configuration variables for the case.
@@ -185,28 +180,36 @@ it with the pinned requests whose responses named the candidate:
 - counter unavailable with strict mode disabled: the evidence remains sampled
   and cannot establish server-counted isolation.
 
-## Evidence package
+## Internal validator artifact bundle
 
-The validator creates one artifact directory per run. Keep that directory as
-the evidence package for the case; add the following sanitized external evidence
-to its `external/` directory:
+The validator creates one artifact directory per run containing its manifest,
+result and JSONL events. This bundle is private material for diagnosis and
+internal assessment; it is not a candidate public artifact. When internal
+review needs supporting material, put reviewed copies of only the following in
+its `external/` directory:
 
-- the generated validator JSON result and JSONL event log;
-- the Dynamo commit and immutable image digest, or `source-build:<commit>`;
-- the validator commit;
-- model, engine, parser and routing-mode descriptions;
+- the immutable image digest or unsigned operator build manifest reference;
 - a non-identifying hardware description, such as GPU model and count;
 - per-frontend and per-worker request counts;
 - the relevant sanitized logs; and
 - the exact reproducible commands with secrets and private addresses replaced
   by descriptive placeholders.
 
-The entire `.rollout/` tree is ignored intentionally. Review and sanitize any
-evidence before adding it to version control.
+The entire `.rollout/` tree is intentionally ignored. Keep the bundle there.
+If root-cause analysis requires raw material, share it separately through an
+approved private channel rather than moving it into the repository.
 
-## Public-repository review
+## Public evidence policy
 
-Before committing evidence, inspect every file and remove or replace:
+The only candidate public runtime artifact is the harness-generated
+`.rollout/runs/evidence.json`. The validator bundle, `external/` contents, raw
+logs and metrics, case summaries, aggregate Markdown, build manifest and
+preflight report remain private review inputs. Do not manually sanitize and
+publish an alternative bundle: doing so would bypass the aggregate schema and
+its fail-closed checks.
+
+Before committing `evidence.json`, inspect it and reject or regenerate it if it
+contains any of:
 
 - credentials, tokens, cookies, authorization headers and signed URLs;
 - internal frontend, worker, service, registry or cluster addresses;
@@ -217,7 +220,8 @@ Before committing evidence, inspect every file and remove or replace:
 - private image repository names and unapproved model identifiers; and
 - stack traces or HTTP errors that embed any of the values above.
 
-Keep Git commit IDs, approved public image digests, aggregate request counts and
-non-identifying hardware descriptions intact because they are needed to
-reproduce and assess the result. Have a second person review the staged diff
-before it is pushed to the public repository.
+Git commit IDs, approved public image digests, unsigned build-manifest hashes,
+aggregate request counts and non-identifying hardware descriptions are expected
+because they are needed to reproduce and assess the result. Have a second
+person review `evidence.json` and the staged diff before either is pushed to the
+public repository.
