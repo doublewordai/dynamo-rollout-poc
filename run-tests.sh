@@ -14,9 +14,6 @@ source "${script_dir}/runtime-env.sh"
 configure_rollout_environment "${rollout_root}"
 
 cd "${script_dir}"
-mkdir -p "${PYTHONPYCACHEPREFIX}" "${PIP_CACHE_DIR}" "${UV_CACHE_DIR}" \
-  "${XDG_CACHE_HOME}" "${HF_HOME}" "${TORCH_HOME}" "${TRITON_CACHE_DIR}" \
-  "${CUDA_CACHE_PATH}" "${VLLM_CACHE_ROOT}" "${TMPDIR}"
 
 if [[ ! -x "${venv_path}/bin/python" ]]; then
   python3 -m venv "${venv_path}"

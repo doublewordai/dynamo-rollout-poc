@@ -14,6 +14,10 @@ FQDN = re.compile(
     r"(?<![A-Za-z0-9-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
     r"[A-Za-z]{2,63}(?![A-Za-z0-9-])"
 )
+CANONICAL_LOCAL_REFERENCE = re.compile(
+    r"^<(?:model|weights)>/[A-Za-z0-9][A-Za-z0-9._-]*$"
+)
+CANONICAL_LOCAL_PREFIXES = ("<model>", "<weights>")
 
 
 def _safe_basename(value: str) -> str:
@@ -128,10 +132,14 @@ def assert_document_sanitized(value: object) -> None:
             pending.extend(item.values())
         elif isinstance(item, (list, tuple)):
             pending.extend(item)
-        elif isinstance(item, str) and (
-            POSIX_ABSOLUTE.search(item)
-            or WINDOWS_ABSOLUTE.search(item)
-            or _contains_ip(item)
-            or (urlparse(item).scheme and urlparse(item).hostname)
-        ):
-            raise ValueError("evidence contains disallowed host detail")
+        elif isinstance(item, str):
+            if CANONICAL_LOCAL_REFERENCE.fullmatch(item):
+                continue
+            if item.startswith(CANONICAL_LOCAL_PREFIXES) or (
+                POSIX_ABSOLUTE.search(item)
+                or WINDOWS_ABSOLUTE.search(item)
+                or _contains_ip(item)
+                or FQDN.fullmatch(item)
+                or (urlparse(item).scheme and urlparse(item).hostname)
+            ):
+                raise ValueError("evidence contains disallowed host detail")

@@ -108,6 +108,8 @@ def record_validator_result(summary: dict, artifacts: Path) -> None:
     result = json.loads(result_files[0].read_text())
     summary["validator_outcome"] = result.get("outcome")
     summary["release_state"] = result.get("release", {}).get("state")
+
+
 def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 

@@ -5,21 +5,27 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from harness import evidence, provenance, run_case
+from harness import evidence, provenance, run_case, sanitize
 
 
 class EvidenceTests(unittest.TestCase):
-    def write_run(self, root: Path, hardware: str = "generic-gpu") -> Path:
+    def write_run(
+        self,
+        root: Path,
+        hardware: str = "generic-gpu",
+        model: str = "example/model",
+        candidate_weights: str | None = None,
+    ) -> Path:
         run = root / "kv-good-1"
         bundle = run / "validator-artifacts" / "bundle"
         bundle.mkdir(parents=True)
         summary = {
             "case": "kv-good-1",
             "mode": "kv",
-            "model": "example/model",
+            "model": model,
             "hardware": hardware,
             "candidate_parser": "hermes",
-            "candidate_weights": None,
+            "candidate_weights": candidate_weights,
             "candidate_hf_overrides": None,
             "candidate_worker_id": "42",
             "validator_exit": 0,
@@ -95,7 +101,7 @@ class EvidenceTests(unittest.TestCase):
     def test_runtime_environment_stays_under_rollout_root(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / ".rollout"
-            environment = run_case.runtime_environment(root)
+            environment = run_case.runtime_environment(root, environ={})
 
             self.assertEqual(environment["ROLLOUT_ROOT"], str(root))
             for name, value in environment.items():
@@ -217,6 +223,46 @@ class EvidenceTests(unittest.TestCase):
         encoded = json.dumps(case["omitted_file_sha256"])
         self.assertNotIn("gpu-worker-7.internal.example", encoded)
         self.assertIn("omitted-", encoded)
+
+    def test_case_evidence_accepts_canonical_local_model_and_weights(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = self.write_run(
+                Path(directory),
+                model="/mnt/models/Qwen3-0.6B",
+                candidate_weights="/private/weights/da87bfb",
+            )
+
+            case = evidence.case_evidence(run)
+
+        self.assertEqual(case["model"], "<model>/Qwen3-0.6B")
+        self.assertIn("<model>/Qwen3-0.6B", case["command"])
+        self.assertIn("<weights>/da87bfb", case["command"])
+        self.assertNotIn("/mnt/models", json.dumps(case))
+        self.assertNotIn("/private/weights", json.dumps(case))
+
+    def test_document_sanitizer_allows_only_exact_canonical_local_tokens(self):
+        sanitize.assert_document_sanitized(
+            {"model": "<model>/Qwen3", "weights": "<weights>/da87bfb"}
+        )
+
+        rejected = (
+            "prefix<weights>/etc",
+            "<weights>/../etc",
+            "<weights>//etc",
+            "<weights>/a/b",
+            "<weights>/",
+            "/mnt/x",
+            "--model=/mnt/x",
+            "a >/etc/x",
+            "https://models.internal.example/Qwen3",
+            "models.internal.example",
+            "2001:db8::7",
+        )
+        for value in rejected:
+            with self.subTest(value=value), self.assertRaisesRegex(
+                ValueError, "host detail"
+            ):
+                sanitize.assert_document_sanitized({"value": value})
 
 
 class ProvenanceTests(unittest.TestCase):
