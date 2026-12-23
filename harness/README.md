@@ -226,13 +226,12 @@ For internal review, the operator hands off:
 - a statement that the four required outcomes and accounting invariants were
   reviewed against the deployment contract.
 
-Do not hand off or commit raw logs, metrics snapshots, configs, environment
-dumps, private paths or the rest of `.rollout/`. Of those files, only the
-reviewed `evidence.json` is a candidate public artifact; the build manifest,
-preflight report and aggregate are internal review inputs. A second person must
-review `evidence.json` and the staged diff before anything is pushed publicly.
-The tooling author must not present an author-operated private run as operator
-evidence.
+Do not include raw logs, metrics snapshots, configs, environment dumps or
+private paths in the routine handoff. If RCA requires them, share them
+separately through an approved private channel. Publication is governed by the
+single [`public evidence policy`](../deploy/README.md#public-evidence-policy):
+only reviewed `evidence.json` is a candidate public artifact. The tooling author
+must not present an author-operated private run as operator evidence.
 
 ## Runtime and output contract
 
@@ -261,7 +260,7 @@ field therefore carries the operator declaration
 declared-source label only; the separate source/runtime match records what the
 installed distribution hashes agree with.
 
-## Evidence
+## Generated private artifacts
 
 Each case writes `.rollout/runs/<case>/` by default:
 
@@ -279,7 +278,7 @@ and the sampled probe count before and after release. Counter interpretation and
 its non-atomic boundary with release are defined once in
 [`deploy/README.md`](../deploy/README.md#acceptance-criteria).
 
-## Sanitized evidence
+## Generate the public-candidate aggregate
 
 `.rollout/` is git-ignored. The raw logs, `/metrics` snapshots and
 `summary.json` can contain local paths, private addresses and host details, so
@@ -296,6 +295,9 @@ request counts, outcomes, and SHA-256 hashes for omitted raw files. Generation
 fails when runtime/source binding does not match, on missing or duplicate
 validator results, and on absolute paths, IP addresses, URLs, or hostnames in
 publishable metadata. Review the generated document before committing it.
+Apply the deployment contract's
+[`public evidence policy`](../deploy/README.md#public-evidence-policy) before
+staging it.
 
 ## Limits
 

@@ -136,5 +136,6 @@ runbook rather than duplicating those commands here.
 
 Scripts and configs go in this repo through pull requests. Use
 conventional-commit titles, e.g. `feat(validator): add tool-call check`. Raw
-`.rollout/` data must not be committed; add only reviewed, sanitized aggregate
-evidence to version control.
+`.rollout/` data must not be committed. The only candidate public runtime
+artifact is the reviewed, harness-generated `evidence.json`; publication policy
+is defined in [`deploy/README.md`](deploy/README.md#public-evidence-policy).

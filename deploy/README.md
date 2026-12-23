@@ -180,11 +180,13 @@ it with the pinned requests whose responses named the candidate:
 - counter unavailable with strict mode disabled: the evidence remains sampled
   and cannot establish server-counted isolation.
 
-## Evidence package
+## Internal validator artifact bundle
 
 The validator creates one artifact directory per run containing its manifest,
-result and JSONL events. Keep it as the evidence package for the case and add
-only the following sanitized external evidence to its `external/` directory:
+result and JSONL events. This bundle is private material for diagnosis and
+internal assessment; it is not a candidate public artifact. When internal
+review needs supporting material, put reviewed copies of only the following in
+its `external/` directory:
 
 - the immutable image digest or unsigned operator build manifest reference;
 - a non-identifying hardware description, such as GPU model and count;
@@ -193,12 +195,21 @@ only the following sanitized external evidence to its `external/` directory:
 - the exact reproducible commands with secrets and private addresses replaced
   by descriptive placeholders.
 
-The entire `.rollout/` tree is ignored intentionally. Review and sanitize any
-evidence before adding it to version control.
+The entire `.rollout/` tree is intentionally ignored. Keep the bundle there.
+If root-cause analysis requires raw material, share it separately through an
+approved private channel rather than moving it into the repository.
 
-## Public-repository review
+## Public evidence policy
 
-Before committing evidence, inspect every file and remove or replace:
+The only candidate public runtime artifact is the harness-generated
+`.rollout/runs/evidence.json`. The validator bundle, `external/` contents, raw
+logs and metrics, case summaries, aggregate Markdown, build manifest and
+preflight report remain private review inputs. Do not manually sanitize and
+publish an alternative bundle: doing so would bypass the aggregate schema and
+its fail-closed checks.
+
+Before committing `evidence.json`, inspect it and reject or regenerate it if it
+contains any of:
 
 - credentials, tokens, cookies, authorization headers and signed URLs;
 - internal frontend, worker, service, registry or cluster addresses;
@@ -209,8 +220,8 @@ Before committing evidence, inspect every file and remove or replace:
 - private image repository names and unapproved model identifiers; and
 - stack traces or HTTP errors that embed any of the values above.
 
-Keep Git commit IDs, approved public image digests, unsigned build-manifest
-hashes, aggregate request counts and non-identifying hardware descriptions
-intact because they are needed to reproduce and assess the result. Have a
-second person review the staged diff before it is pushed to the public
-repository.
+Git commit IDs, approved public image digests, unsigned build-manifest hashes,
+aggregate request counts and non-identifying hardware descriptions are expected
+because they are needed to reproduce and assess the result. Have a second
+person review `evidence.json` and the staged diff before either is pushed to the
+public repository.
