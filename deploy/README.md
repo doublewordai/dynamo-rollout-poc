@@ -17,25 +17,11 @@ arguments and Doubleword deployment conventions have been selected.
 
 ## Dynamo build
 
-The readiness implementation is not on Dynamo `main`. For an experimental
-etcd run, the minimum stack ends at upstream PR #19602. Its 4 Dec 2026 head was:
-
-```text
-78f8c4c65bfc92beb7506f4a9f6ffc0a1c19d455
-```
-
-This is a reproducible experimental target, not a claim of compatibility with
-current Dynamo `main`: the root PR #19598 currently conflicts with `main` and
-must be rebased by the upstream owners before merge. Do not use a floating
-branch or image tag in recorded evidence.
-
-The experiment operator, not the tooling author, builds and installs the pinned
-runtime. For a non-editable native wheel, the operator creates the unsigned
-build manifest and runs the CPU preflight before allocating a GPU. The manifest
-only matches installed distribution hashes to its named commit; it is not
-independent supply-chain provenance or proof of exclusive source-to-binary
-derivation. The commands and runtime-hygiene contract live only in the canonical
-[`harness/README.md`](../harness/README.md).
+The readiness implementation is not on Dynamo `main`; do not substitute a
+floating branch or image tag. The exact experimental commit, source-build
+procedure, unsigned-manifest semantics and CPU preflight live only in the
+canonical [`harness/README.md`](../harness/README.md). The experiment operator,
+not the tooling author, executes that runbook.
 
 ## Run the validator
 
