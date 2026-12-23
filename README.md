@@ -121,17 +121,16 @@ out of scope here, but the signals it needs are in scope.
 
 - [`deploy/README.md`](deploy/README.md) owns the validator configuration,
   admission outcomes, acceptance criteria and evidence-review policy.
-- [`harness/README.md`](harness/README.md) owns local end-to-end execution,
-  generated files and sanitized aggregate evidence.
+- [`harness/README.md`](harness/README.md) is the canonical operator runbook for
+  building/matching the runtime, preflight, local end-to-end execution, runtime
+  hygiene, generated files and sanitized aggregate evidence.
 - [`repro/parser-mismatch/`](repro/parser-mismatch/) owns the parser limitation
   reproducer.
 
-Repo-managed run state defaults to the disposable `.rollout/` tree through
-`ROLLOUT_ROOT`. Caller-provided model, compiler and package cache locations are
-preserved and may therefore live outside that tree. Temporary IPC paths are
-also preserved when provided; otherwise the harness creates and removes a short
-private system-temp directory. Temporary IPC and reusable caches are not run
-artifacts. The referenced runbooks document durable output paths where relevant.
+PR tooling authors do not produce publishable runtime results. The operator
+builds the pinned commits, creates the unsigned build manifest, runs preflight
+and GPU cases, and reviews the sanitized evidence. Follow the canonical harness
+runbook rather than duplicating those commands here.
 
 ## Contributing
 

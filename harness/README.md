@@ -1,4 +1,4 @@
-# Local run harness
+# Operator run harness
 
 `run_case.py` runs one experiment case on one machine with one GPU. It starts
 everything itself and stops it at the end:
@@ -18,16 +18,18 @@ ID, writes a validator config from `config.example.yaml`, and runs
 
 ## Requirements
 
-- A Dynamo build that includes the readiness stack (ai-dynamo/dynamo#19598 to
-  ai-dynamo/dynamo#19618), including native `ai-dynamo-runtime` bindings built
-  from the recorded checkout, installed in a venv together with vLLM.
+- An operator-built Dynamo runtime that includes the readiness stack
+  (ai-dynamo/dynamo#19598 to ai-dynamo/dynamo#19618), with `ai-dynamo` and
+  `ai-dynamo-runtime` installed in a venv together with vLLM. For non-editable
+  wheels, the build manifest matches installed distribution hashes to the
+  recorded checkout; it does not prove exclusive source-to-binary derivation.
 - The `etcd` and `nats-server` binaries.
 - Linux `/proc`, used to prove that the spawned preflight processes own their
   dynamically allocated loopback listeners.
 - About 9 GB of free GPU memory for the default model, Qwen/Qwen3-0.6B. Each
   worker takes a third of the GPU.
 
-## Run
+## Operator run
 
 ```bash
 export DYNAMO_PYTHON=/path/to/dynamo-venv/bin/python
@@ -81,8 +83,11 @@ Temporary IPC state is not a run artifact. Caller-provided `TMPDIR`, `TMP` and
 directory and removes it in `finally`; durable run state still defaults to
 `.rollout/`.
 
-No container image runs here, so the run metadata records
-`dynamo_image: source-build:<dynamo_commit>` instead of an image digest.
+No container image runs here. The validator's required `dynamo_image` metadata
+field therefore carries the operator declaration
+`source-build:<dynamo_commit>` instead of an image digest. Treat that value as a
+declared-source label only; the separate source/runtime match records what the
+installed distribution hashes agree with.
 
 ## Evidence
 
@@ -124,4 +129,5 @@ publishable metadata. Review the generated document before committing it.
 
 - Candidate-local parser mismatch is not a valid rejection case; see the
   dedicated [`repro/parser-mismatch/`](../repro/parser-mismatch/).
-- Ports are fixed, so run one case at a time.
+- `run_case.py` GPU-case ports are fixed, so run one case at a time. The CPU
+  preflight allocates fresh ports and proves listener ownership separately.

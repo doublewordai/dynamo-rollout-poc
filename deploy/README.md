@@ -29,6 +29,14 @@ current Dynamo `main`: the root PR #19598 currently conflicts with `main` and
 must be rebased by the upstream owners before merge. Do not use a floating
 branch or image tag in recorded evidence.
 
+The experiment operator, not the tooling author, builds and installs the pinned
+runtime. For a non-editable native wheel, the operator creates the unsigned
+build manifest and runs the CPU preflight before allocating a GPU. The manifest
+only matches installed distribution hashes to its named commit; it is not
+independent supply-chain provenance or proof of exclusive source-to-binary
+derivation. The commands and runtime-hygiene contract live only in the canonical
+[`harness/README.md`](../harness/README.md).
+
 ## Run the validator
 
 ```bash
@@ -90,7 +98,8 @@ Change only the routing mode or candidate fault named by the case.
 
 For every case:
 
-1. Verify the configured Dynamo commit and immutable image digest, or `source-build:<commit>` for a run from a local build.
+1. Record the configured Dynamo commit and immutable image digest, or confirm
+   that the canonical operator preflight passed for a local runtime.
 2. Start both frontends and the ready incumbent worker.
 3. Start a fresh candidate and confirm `/health` reports the startup hold.
 4. Set `ROUTING_MODE` and the other configuration variables for the case.
@@ -187,14 +196,11 @@ it with the pinned requests whose responses named the candidate:
 
 ## Evidence package
 
-The validator creates one artifact directory per run. Keep that directory as
-the evidence package for the case; add the following sanitized external evidence
-to its `external/` directory:
+The validator creates one artifact directory per run containing its manifest,
+result and JSONL events. Keep it as the evidence package for the case and add
+only the following sanitized external evidence to its `external/` directory:
 
-- the generated validator JSON result and JSONL event log;
-- the Dynamo commit and immutable image digest, or `source-build:<commit>`;
-- the validator commit;
-- model, engine, parser and routing-mode descriptions;
+- the immutable image digest or unsigned operator build manifest reference;
 - a non-identifying hardware description, such as GPU model and count;
 - per-frontend and per-worker request counts;
 - the relevant sanitized logs; and
@@ -217,7 +223,8 @@ Before committing evidence, inspect every file and remove or replace:
 - private image repository names and unapproved model identifiers; and
 - stack traces or HTTP errors that embed any of the values above.
 
-Keep Git commit IDs, approved public image digests, aggregate request counts and
-non-identifying hardware descriptions intact because they are needed to
-reproduce and assess the result. Have a second person review the staged diff
-before it is pushed to the public repository.
+Keep Git commit IDs, approved public image digests, unsigned build-manifest
+hashes, aggregate request counts and non-identifying hardware descriptions
+intact because they are needed to reproduce and assess the result. Have a
+second person review the staged diff before it is pushed to the public
+repository.
